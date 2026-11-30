@@ -3,7 +3,7 @@
 // This is CUSTOM firmware; none of the FluidNC code executes here.
 // Leave false for initial bench testing (PING, LIMITS, MODE, MEASURE).
 // Enable only after verifying DIR levels, driver wiring, switch states and physical stop.
-constexpr bool MOTION_ENABLED = true;
+constexpr bool MOTION_ENABLED = false;
 constexpr int MOTOR_STEPS_PER_REV = 400;
 constexpr int MICROSTEP = 16; // inferred from measured 160 steps/mm; check driver DIP table
 constexpr float BELT_PITCH_MM = 2.0f;
