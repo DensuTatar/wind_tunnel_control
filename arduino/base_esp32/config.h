@@ -13,9 +13,9 @@ constexpr float X_MAX_MM = 344.0f, Z_MAX_MM = 310.0f;
 constexpr float X_POSITION_CALIBRATION = 1.0f, Z_POSITION_CALIBRATION = 1.0f;
 // Positive motor direction is LOW with these settings. Verify with drivers disconnected.
 constexpr bool MOTOR_A_DIR_INVERT = true, MOTOR_B_DIR_INVERT = true;
-constexpr int MOTOR_A_STEP_PIN = 4, MOTOR_A_DIR_PIN = 5;
-constexpr int MOTOR_B_STEP_PIN = 6, MOTOR_B_DIR_PIN = 7;
-constexpr int X_MIN_LIMIT_PIN = 0, Z_MIN_LIMIT_PIN = 1;
+constexpr int MOTOR_A_STEP_PIN = 4,26, MOTOR_A_DIR_PIN = 27;
+constexpr int MOTOR_B_STEP_PIN = 32, MOTOR_B_DIR_PIN = 33;
+constexpr int X_MIN_LIMIT_PIN = 18, Z_MIN_LIMIT_PIN = 19;
 constexpr int X_MAX_LIMIT_PIN = -1, Z_MAX_LIMIT_PIN = -1; // optional, not installed
 constexpr bool LIMIT_ACTIVE_LOW = true;
 constexpr float MAX_FEED_MM_MIN = 12400.0f;
