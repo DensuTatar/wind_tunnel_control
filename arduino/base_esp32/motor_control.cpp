@@ -46,7 +46,9 @@ bool CoreXZController::service() {
         else if (c != '\r' && c != '\n') { stopped = true; fault = "UNEXPECTED_BUSY_INPUT"; }
     }
     if (stopped) return fail(fault);
-    if (millis()-heartbeat >= HEARTBEAT_TIMEOUT_MS) return fail("HOST_TIMEOUT");
+    if (HEARTBEAT_ENABLED &&
+    millis()-heartbeat >= HEARTBEAT_TIMEOUT_MS)
+    return fail("HOST_TIMEOUT");
     // Yield to FreeRTOS occasionally. Software pulse generation is not hard real time.
     if (millis()-lastYield >= 20) { delay(1); lastYield = millis(); }
     return true;
@@ -132,17 +134,28 @@ bool CoreXZController::axisSegment(bool xAxis,float distance,float feed,Phase ph
     return segment(s,xAxis?s:-s,feed,phase,hit);
 }
 bool CoreXZController::homeAxis(bool xAxis) {
-    Phase seek=xAxis?SEEK_X:SEEK_Z, release=xAxis?RELEASE_X:RELEASE_Z;
+    Phase seek=xAxis?SEEK_X:SEEK_Z; 
+    Phase release=xAxis ? RELEASE_X:RELEASE_Z;
+
+    const char* axis = xAxis ? "X" : "Z"; // ADD THIS
+
     bool hit=false;
+
     auto pressed=[&](){return xAxis?xMinTriggered():zMinTriggered();};
     auto pullOff=[&](){
         if (!axisSegment(xAxis,HOME_PULLOFF_MM,HOME_FEED_MM_MIN,release,hit)) return false;
         if (!waitUs(HOME_SETTLE_MS*1000UL)) return false;
         return !pressed() || fail("SWITCH_DID_NOT_RELEASE");
     };
+    Serial.printf("DEBUG,%s,HOMING_STARTED\n", axis);
+
     // Recover from starting on a pressed switch, then seek within a bounded distance.
     if (pressed() && !pullOff()) return false;
+
     float maxTravel=xAxis?X_MAX_MM:Z_MAX_MM;
+
+    Serial.printf("DEBUG,%s,COARSE_SEEK\n", axis);
+
     if (!axisSegment(xAxis,-(maxTravel+HOME_PULLOFF_MM),HOME_SEEK_MM_MIN,seek,hit)) return false;
     if (!hit) return fail("HOME_SWITCH_NOT_FOUND");
     if (!waitUs(HOME_SETTLE_MS*1000UL)) return false;
@@ -154,13 +167,34 @@ bool CoreXZController::homeAxis(bool xAxis) {
     if (!pressed()) return fail("UNSTABLE_HOME_SWITCH");
     return pullOff();
 }
+
 bool CoreXZController::home() {
-    homed=false;
+    homed = false;
     if (!start()) return false;
-    if (!homeAxis(false) || !homeAxis(true)) return false; // Z first, then X
-    if (xMinTriggered() || zMinTriggered() || xMaxTriggered() || zMaxTriggered()) return fail("LIMIT_STILL_ACTIVE");
-    a=b=0; homed=true; fault="NONE"; return true;
+
+    // Home Z axis first
+    if (!homeAxis(false)) return false;
+
+    // Ensure Z switch is released before X homing
+    if (zMinTriggered())
+        return fail("Z_SWITCH_STILL_ACTIVE");
+
+    // Home X axis second
+    if (!homeAxis(true)) return false;
+
+    // Final check of all limit switches
+    if (xMinTriggered() || zMinTriggered() ||
+        xMaxTriggered() || zMaxTriggered())
+        return fail("LIMIT_STILL_ACTIVE");
+
+    // Establish home position
+    a = b = 0;
+    homed = true;
+    fault = "NONE";
+
+    return true;
 }
+
 bool CoreXZController::moveTo(float x,float z,float feed) {
     if (!homed) return fail("HOME_REQUIRED");
     if (!isfinite(x)||!isfinite(z)||!isfinite(feed)||x<0||x>X_MAX_MM||z<0||z>Z_MAX_MM||feed<1||feed>MAX_FEED_MM_MIN)
