@@ -32,7 +32,15 @@ float readAirSpeed()
                     (FS7_K * FS7_U0_V * FS7_U0_V);
     // Below the fitted zero-flow offset the fractional power is undefined.
     // Report zero, not a negative or complex velocity (check offset in tests).
-    return q <= 0.0f ? 0.0f : powf(q, 1.0f / FS7_N);
+    const float velocity =
+    q <= 0.0f ? 0.0f : powf(q, 1.0f / FS7_N);
+
+Serial.printf(
+    "DEBUG,SENSOR,ADC_V=%.6f,U=%.6f,Q=%.6f,V=%.6f\n",
+    adcV, U, q, velocity
+);
+
+return velocity;
 }
 
 
