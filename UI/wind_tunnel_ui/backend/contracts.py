@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Protocol, Callable
 import threading
 from machine_settings import X_MIN, X_MAX, Z_MIN, Z_MAX, MAX_FEED, INITIAL_FEED
-from measurement_settings import SETTLE_S, READINGS_PER_NODE
+from measurement_settings import SETTLE_S, READINGS_PER_NODE, MAX_READINGS_PER_NODE
 
 
 @dataclass(frozen=True)
@@ -63,7 +63,7 @@ class ScanPlan:
         for x in (self.x_start, self.x_end):
             for z in (self.z_start, self.z_end):
                 limits.validate(Position(x, z))
-        if not 0 <= self.settle_s <= 120 or not 1 <= self.samples_per_point <= 100:
+        if not 0 <= self.settle_s <= 120 or not 1 <= self.samples_per_point <= MAX_READINGS_PER_NODE:
             raise ValueError("Invalid settling time or sample count")
         if not 1 <= self.feed_mm_min <= MAX_FEED:
             raise ValueError(f"Requested feed must be 1–{MAX_FEED:g} mm/min")

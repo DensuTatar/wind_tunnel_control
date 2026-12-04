@@ -126,6 +126,51 @@ class ScanIntegrationTests(unittest.TestCase):
             times = [float(r['t_s']) for r in raw_rows]; self.assertEqual(times, sorted(times))
             c.disconnect()
 
+    def test_baseline_is_advisory_for_manual_sample_count(self):
+        from backend.contracts import ScanPlan
+        from backend.measurement.baseline import BaselineResult, recommend_sampling
+        from measurement_settings import READINGS_PER_NODE, MAX_READINGS_PER_NODE
+        from unittest.mock import patch
+
+        self.assertEqual(READINGS_PER_NODE, 5)
+        self.assertEqual(GridSpec().to_scan_plan().samples_per_point, 5)
+        # sigma=1, T_int=0.3 -> 60-second recommendation; 600 readings at 10 Hz.
+        baseline = BaselineResult(601, 60.0, 10.0, 5.0, 1.0, 0.3)
+        rec = recommend_sampling(baseline)
+        self.assertAlmostEqual(rec.t_avg_s, 60.0)
+        self.assertEqual(rec.n_readings, 600)
+        # Reject counts outside the shared GUI/plan range.
+        for bad in (0, MAX_READINGS_PER_NODE + 1):
+            with self.assertRaises(ValueError):
+                ScanPlan(0, 5, 0, 5, 2, 2, 0, bad, 1200).validate(MachineLimits())
+        for n in (5, 2, 12, 600):
+            with self.subTest(n=n), tempfile.TemporaryDirectory() as d:
+                c = WindTunnelController(lambda *a: None, output_dir=d)
+                c.connect('Simulation'); c.home()
+                c.baseline = (baseline, rec)
+                # Fake clock gives actual timestamps without a hardware wait.
+                clock = FakeClock()
+                sensor = FakeSensor([4, 6], clock)
+                sensor.disconnect = lambda: None
+                c.sensor = sensor
+                def sample_with_clock(sensor, n, cancelled, **kwargs):
+                    # Reject any reintroduced mandatory baseline span before it can delay the test.
+                    self.assertEqual(kwargs.get('min_span_s', 0), 0)
+                    return sample_node(sensor, n, cancelled, clock=clock, sleep=clock.sleep, **kwargs)
+                with patch('backend.controller.sample_node', side_effect=sample_with_clock):
+                    c.run_scan(ScanPlan(0, 5, 0, 5, 2, 2, 0, n, 1200))
+                self.assertEqual(sensor.calls, 4*n)
+                with next(Path(d).glob('simulation/*.csv')).open() as f:
+                    rows = list(csv.DictReader(f))
+                with next(Path(d).glob('simulation/raw/*_raw.csv')).open() as f:
+                    raw_rows = list(csv.DictReader(f))
+                self.assertEqual(len(rows), 4)
+                self.assertEqual(len(raw_rows), 4*n)
+                self.assertTrue(all(int(r['n_readings']) == n for r in rows))
+                self.assertTrue(all(r['se_ms'] and r['se_target_met'] == 'False' for r in rows))
+                self.assertEqual(c.baseline, (baseline, rec))
+                c.disconnect()
+
 
 if __name__ == '__main__':
     unittest.main()

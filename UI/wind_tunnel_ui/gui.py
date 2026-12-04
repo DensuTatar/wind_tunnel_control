@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 import pyqtgraph as pg
 
-from measurement_settings import BASELINE_DEFAULT_S, SE_TARGET_MS
+from measurement_settings import BASELINE_DEFAULT_S, SE_TARGET_MS, READINGS_PER_NODE, MAX_READINGS_PER_NODE
 from backend import WindTunnelController, ScanPlan, MachineLimits, GridSpec
 
 
@@ -197,6 +197,7 @@ class MainWindow(QMainWindow):
         self.baseline_progress = QProgressBar(); self.baseline_progress.setValue(0)
         self.baseline_result = QLabel("No baseline yet. Home first, then start the baseline.")
         self.baseline_result.setWordWrap(True)
+        self.recommended_n = None
         bl.addWidget(QLabel("Duration"), 0, 0); bl.addWidget(self.baseline_s, 0, 1)
         bl.addWidget(self.baseline_btn, 0, 2); bl.addWidget(self.baseline_cancel_btn, 0, 3)
         bl.addWidget(self.baseline_progress, 1, 0, 1, 4); bl.addWidget(self.baseline_result, 2, 0, 1, 4)
@@ -212,15 +213,23 @@ class MainWindow(QMainWindow):
         self.nx = QSpinBox(); self.nx.setRange(2,51); self.nx.setValue(coarse.nx)
         self.nz = QSpinBox(); self.nz.setRange(2,51); self.nz.setValue(coarse.nz)
         self.settle = spin(0,120,coarse.settle_s,1," s")
-        self.samples = QSpinBox(); self.samples.setRange(1,100); self.samples.setValue(coarse.samples_per_point)
+        self.samples = QSpinBox(); self.samples.setRange(1, MAX_READINGS_PER_NODE); self.samples.setValue(coarse.samples_per_point)
         fields = [("X start", self.x_start), ("X end", self.x_end), ("Z start", self.z_start),
                   ("Z end", self.z_end), ("X points", self.nx), ("Z points", self.nz),
-                  ("Settle", self.settle), ("Samples / point", self.samples)]
+                  ("Settle", self.settle), ("Readings / point (N)", self.samples)]
         for index, (label, entry) in enumerate(fields):
             col = (index // 4) * 2
             row = index % 4
             grid.addWidget(QLabel(label), row, col)
             grid.addWidget(entry, row, col+1)
+        self.use_recommendation_btn = button("Use recommendation", self.use_recommended_samples, "soft")
+        self.reset_samples_btn = button("Reset to 5", lambda: self.samples.setValue(READINGS_PER_NODE), "soft")
+        self.sampling_note = QLabel("Exactly the selected N readings are taken at each point.")
+        self.sampling_note.setWordWrap(True)
+        grid.addWidget(self.use_recommendation_btn, 4, 0, 1, 2)
+        grid.addWidget(self.reset_samples_btn, 4, 2, 1, 2)
+        grid.addWidget(self.sampling_note, 5, 0, 1, 4)
+        self.samples.valueChanged.connect(self.update_sampling_note)
         layout.addWidget(box)
         self.point_count = QLabel(f"{self.nx.value()*self.nz.value()} points")
         for ctrl in (self.nx, self.nz):
@@ -332,6 +341,20 @@ class MainWindow(QMainWindow):
 
         self.executor.submit(worker)
 
+    def use_recommended_samples(self):
+        if not self.busy and self.recommended_n is not None and 1 <= self.recommended_n <= MAX_READINGS_PER_NODE:
+            self.samples.setValue(self.recommended_n)
+
+    def update_sampling_note(self):
+        n = self.samples.value()
+        message = f"Exactly {n} readings per point; no mandatory baseline averaging time."
+        if self.recommended_n is not None:
+            if n < self.recommended_n:
+                message += " Below recommendation: target SE may not be met."
+            if self.recommended_n > MAX_READINGS_PER_NODE:
+                message += f" Recommendation exceeds the {MAX_READINGS_PER_NODE:,} reading limit."
+        self.sampling_note.setText(message)
+
     def start_scan(self):
         plan = ScanPlan(self.x_start.value(), self.x_end.value(), self.z_start.value(),
                         self.z_end.value(), self.nx.value(), self.nz.value(),
@@ -368,6 +391,10 @@ class MainWindow(QMainWindow):
         self.motion_port.setEnabled(not self.connected and not self.busy and self.mode.currentText() != "Simulation")
         dry = self.mode.currentText() == "Custom ESP32 movement only"
         self.samples.setEnabled(not dry and not self.busy)
+        self.reset_samples_btn.setEnabled(not dry and not self.busy)
+        self.use_recommendation_btn.setEnabled(available and self.sensor_active and not dry
+                                               and self.recommended_n is not None
+                                               and 1 <= self.recommended_n <= MAX_READINGS_PER_NODE)
         self.scan_btn.setText("START MOVEMENT-ONLY GRID TEST" if dry else "START AUTOMATIC SCAN")
         self.arm.setEnabled(not self.busy and self.mode.currentText() != "Simulation")
         self.home_btn.setEnabled(available and self.motion_enabled)
@@ -389,6 +416,8 @@ class MainWindow(QMainWindow):
             if kind == "connected":
                 self.connected = True
                 self.baseline_result.setText("No baseline yet. Home first, then start the baseline.")
+                self.recommended_n = None
+                self.update_sampling_note()
                 self.homed = False
                 self.sensor_active = data["sensor"]
                 self.motion_enabled = data["motion_enabled"]
@@ -410,6 +439,9 @@ class MainWindow(QMainWindow):
                     self.log("Motion locked by firmware config.h; bench-check first.")
                 self.log("Connected to " + data["mode"] + (" (sensor active)" if data["sensor"] else " (no sensor)"))
             elif kind == "disconnected":
+                self.recommended_n = None
+                self.baseline_result.setText("No baseline yet. Home first, then start the baseline.")
+                self.update_sampling_note()
                 self.connected = False
                 self.homed = False
                 self.sensor_active = False
@@ -432,13 +464,15 @@ class MainWindow(QMainWindow):
                 self.baseline_progress.setValue(int(data["elapsed"] * 10))
             elif kind == "baseline_finished":
                 r, rec = data["result"], data["recommendation"]
+                self.recommended_n = rec.n_readings
                 self.baseline_progress.setValue(self.baseline_progress.maximum())
                 self.baseline_result.setText(
                     f"{r.n} readings in {r.duration_s:.0f} s ({r.fs_hz:.0f} Hz).  mean {r.mean_ms:.3f} m/s,  "
                     f"sigma {r.sigma_ms:.4f} m/s,  T_int {r.t_int_s*1000:.1f} ms.\n"
-                    f"For SE = {rec.se_target_ms} m/s a node needs T_avg = {rec.t_avg_s:.2f} s "
-                    f"(about {rec.n_readings} readings). Scan automatically enforces this duration; "
-                    f"Samples / point is a minimum.")
+                    f"For SE = {rec.se_target_ms} m/s: N_eff required = {rec.n_eff_required:.2f}, "
+                    f"recommended N = {rec.n_readings:,} raw readings (T_avg ~ {rec.t_avg_s:.2f} s). "
+                    "Advisory only; your selected readings / point are unchanged.")
+                self.update_sampling_note()
                 self.log("Baseline complete: " + data["path"])
             elif kind == "scan_finished":
                 self.output.setText(f"Saved {data['count']} points to {data['path']}")

@@ -9,7 +9,7 @@ from .contracts import Position, MachineLimits, ScanPlan
 from .simulators import SimulatedMotion, SimulatedSensor
 from .measurement.sampling import sample_node, record_for
 from .measurement.baseline import analyze_baseline, recommend_sampling
-from measurement_settings import BASELINE_MIN_INTERVAL_S, SE_TARGET_MS, READINGS_PER_NODE
+from measurement_settings import BASELINE_MIN_INTERVAL_S, SE_TARGET_MS
 from .custom_esp32_adapter import CustomESP32, SharedSensor
 from machine_settings import MAX_FEED
 from uuid import uuid4
@@ -129,10 +129,8 @@ class WindTunnelController:
             return self.run_dry_scan(plan)
         plan.validate(self.limits)
         self.records = []
-        baseline, recommendation = self.baseline if self.baseline else (None, None)
-        min_span = recommendation.t_avg_s if recommendation else 0.0
-        # The GUI sample count remains a lower bound; duration is enforced independently.
-        min_n = max(plan.samples_per_point, READINGS_PER_NODE) if baseline else plan.samples_per_point
+        baseline = self.baseline[0] if self.baseline else None
+        # The baseline is advisory; the operator selects the exact raw reading count.
         folder = self.output_dir / self.source.lower()
         raw_folder = folder / "raw"
         raw_folder.mkdir(parents=True, exist_ok=True)
@@ -155,8 +153,9 @@ class WindTunnelController:
                     position = self.motion.move_to(position, plan.feed_mm_min, self.cancel)
                     self.notify("position", position)
                     self._sleep_interruptibly(plan.settle_s)
-                    node = sample_node(self.sensor, min_n, self.cancel, min_span_s=min_span,
+                    node = sample_node(self.sensor, plan.samples_per_point, self.cancel,
                                        interval_s=BASELINE_MIN_INTERVAL_S if baseline else 0.0)
+                    self._check_cancel()
                     n_eff = min(node.n, max(1.0, node.span_s / (2 * baseline.t_int_s))) if baseline else None
                     se = baseline.sigma_ms / math.sqrt(n_eff) if baseline else None
                     reading = node.summary()
