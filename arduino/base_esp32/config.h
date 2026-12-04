@@ -31,5 +31,5 @@ constexpr bool HEARTBEAT_ENABLED = false;
 // FS7 EvaKit analog output, wired through the measured 3:1 divider.
 constexpr int AIR_SPEED_SENSOR_PIN = 34, PRESSURE_SENSOR_PIN = -1, TEMPERATURE_SENSOR_PIN = -1;
 constexpr float VOLTAGE_DIVIDER_RATIO = 3.0f;
-constexpr float FS7_U0_V = 1.5964f, FS7_K = 0.657f, FS7_N = 0.5165f;
+constexpr float FS7_U0_V = 1.5964f, FS7_K = 0.6519f, FS7_N = 0.5152f;
 constexpr bool DEMO_SENSOR_MODE = false;
