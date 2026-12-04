@@ -21,7 +21,7 @@ class FakeSerial:
         if cmd=='!': self.pos=None; return len(data)
         if cmd=='~': return len(data)
         if cmd=='PING': r='OK,PONG,WINDTUNNEL_CUSTOM_V2'
-        elif cmd=='CAPS': r='OK,CAPS,'+('ENABLED' if self.enabled else 'LOCKED')+',340.0,300.0,3000.0'
+        elif cmd=='CAPS': r='OK,CAPS,'+('ENABLED' if self.enabled else 'LOCKED')+',344.0,310.0,12400.0'
         elif cmd=='MODE': r='OK,MODE,'+self.mode
         elif cmd=='HOME':
             if self.defer: return len(data)
@@ -68,8 +68,8 @@ class Tests(unittest.TestCase):
         with self.assertRaises(RuntimeError): a.get_status()
     def test_reject_out_of_bounds(self):
         a,f=self.adapter(); a.home(threading.Event())
-        with self.assertRaises(ValueError): a.move_to(Position(341,0),60,threading.Event())
-        with self.assertRaises(ValueError): a.move_to(Position(1,1),3001,threading.Event())
+        with self.assertRaises(ValueError): a.move_to(Position(345,0),60,threading.Event())
+        with self.assertRaises(ValueError): a.move_to(Position(1,1),12401,threading.Event())
         self.assertFalse(any(x.startswith(b'MOVE') for x in f.writes))
     def test_simulation_scan(self):
         with tempfile.TemporaryDirectory() as d:
@@ -97,6 +97,6 @@ class Tests(unittest.TestCase):
         with self.assertRaises(InterruptedError): a.move_to(Position(5,5),60,ev)
         self.assertFalse(any(x.startswith(b'MOVE') for x in f.writes))
     def test_grid_and_limits(self):
-        p=ScanPlan(0,10,0,20,3,2,0,1,3000); p.validate(MachineLimits()); self.assertEqual(list(p.points())[-1],Position(0,20))
-        with self.assertRaises(ValueError): ScanPlan(0,341,0,20,2,2).validate(MachineLimits())
+        p=ScanPlan(0,10,0,20,3,2,0,1,12400); p.validate(MachineLimits()); self.assertEqual(list(p.points())[-1],Position(0,20))
+        with self.assertRaises(ValueError): ScanPlan(0,345,0,20,2,2).validate(MachineLimits())
 if __name__=='__main__': unittest.main()

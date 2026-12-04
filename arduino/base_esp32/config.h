@@ -11,7 +11,7 @@ constexpr int DRIVE_PULLEY_TEETH = 20;
 constexpr float STEPS_PER_MM = MOTOR_STEPS_PER_REV * MICROSTEP / (BELT_PITCH_MM * DRIVE_PULLEY_TEETH);
 constexpr float X_MAX_MM = 344.0f, Z_MAX_MM = 310.0f;
 constexpr float X_POSITION_CALIBRATION = 1.0f, Z_POSITION_CALIBRATION = 1.0f;
-// Positive motor direction is LOW with these settings. Verify with drivers disconnected.
+// Positive logical direction drives DIR HIGH when inversion is false. Verify with drivers disconnected.
 constexpr bool MOTOR_A_DIR_INVERT = false, MOTOR_B_DIR_INVERT = false;
 constexpr int MOTOR_A_STEP_PIN = 26, MOTOR_A_DIR_PIN = 27;
 constexpr int MOTOR_B_STEP_PIN = 32, MOTOR_B_DIR_PIN = 33;
@@ -28,7 +28,8 @@ constexpr unsigned STEP_PULSE_US = 10, DIR_SETUP_US = 1000;
 constexpr unsigned HEARTBEAT_TIMEOUT_MS = 2000; // host sends '~' while moving
 constexpr bool HEARTBEAT_ENABLED = false;
 // No ENA toggling: drivers remain enabled/holding. Mechanically secure vertical load.
-// Real sensor GPIOs/calibration remain unassigned until verified electrically.
+// FS7 EvaKit analog output, wired through the measured 3:1 divider.
 constexpr int AIR_SPEED_SENSOR_PIN = 34, PRESSURE_SENSOR_PIN = -1, TEMPERATURE_SENSOR_PIN = -1;
-constexpr float VOLTAGE_DIVIDER_RATIO = 5.0f; // placeholder, NOT a wiring recommendation
+constexpr float VOLTAGE_DIVIDER_RATIO = 3.0f;
+constexpr float FS7_U0_V = 1.5964f, FS7_K = 0.657f, FS7_N = 0.5165f;
 constexpr bool DEMO_SENSOR_MODE = false;

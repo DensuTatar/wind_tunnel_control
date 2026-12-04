@@ -5,8 +5,11 @@ from datetime import datetime
 from pathlib import Path
 import threading
 import time
-from .contracts import Position, Measurement, MachineLimits, ScanPlan
+from .contracts import Position, MachineLimits, ScanPlan
 from .simulators import SimulatedMotion, SimulatedSensor
+from .measurement.sampling import sample_node, record_for
+from .measurement.baseline import analyze_baseline, recommend_sampling
+from measurement_settings import BASELINE_MIN_INTERVAL_S, SE_TARGET_MS, READINGS_PER_NODE
 from .custom_esp32_adapter import CustomESP32, SharedSensor
 from machine_settings import MAX_FEED
 from uuid import uuid4
@@ -21,6 +24,8 @@ class WindTunnelController:
         self.sensor = None
         self.mode = None
         self.cancel = threading.Event()
+        self.baseline_cancel = threading.Event()   # soft cancel for the baseline; does not touch machine state
+        self.baseline = None
         self.records = []
         self.homed = False
         self.connected = False
@@ -64,6 +69,7 @@ class WindTunnelController:
         if self.sensor:
             self.sensor.disconnect()
         self.motion, self.sensor = None, None
+        self.baseline = None
         self.connected = False
         self.homed = False
         self._sensor_connected = False
@@ -112,48 +118,104 @@ class WindTunnelController:
         return reading
 
     def run_scan(self, plan: ScanPlan):
+        """Stop-and-go scan: move, settle, take plan.samples_per_point readings, repeat.
+
+        Writes two CSVs: a node summary (one row per node: mean, scatter, window span)
+        and, in a raw/ subfolder, every individual reading with its time. The raw data is
+        what the baseline analysis (sigma, T_int, drift) and the pooled-sigma check need.
+        """
         self._require_homed()
         if not self.sensor:
             return self.run_dry_scan(plan)
         plan.validate(self.limits)
         self.records = []
+        baseline, recommendation = self.baseline if self.baseline else (None, None)
+        min_span = recommendation.t_avg_s if recommendation else 0.0
+        # The GUI sample count remains a lower bound; duration is enforced independently.
+        min_n = max(plan.samples_per_point, READINGS_PER_NODE) if baseline else plan.samples_per_point
         folder = self.output_dir / self.source.lower()
-        folder.mkdir(parents=True, exist_ok=True)
-        filename = folder / ("scan_" + datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8] + ".csv")
+        raw_folder = folder / "raw"
+        raw_folder.mkdir(parents=True, exist_ok=True)
+        stem = "scan_" + datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8]
+        filename = folder / (stem + ".csv")
+        raw_filename = raw_folder / (stem + "_raw.csv")
         total = plan.nx * plan.nz
         self.notify("scan_progress", {"done": 0, "total": total})
         self.notify("activity", "Scanning")
+        t_scan0 = time.perf_counter()   # t_s columns are seconds since the start of the scan
         try:
-            with filename.open("w", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                writer.writerow(["timestamp", "x_mm", "z_mm", "speed_ms", "pressure_pa", "temperature_c", "source"])
-                for i, position in enumerate(plan.points(), 1):
+            with filename.open("w", newline="", encoding="utf-8") as f, \
+                 raw_filename.open("w", newline="", encoding="utf-8") as fr:
+                writer, raw_writer = csv.writer(f), csv.writer(fr)
+                writer.writerow(["timestamp", "i", "j", "x_mm", "z_mm", "speed_ms", "speed_std_ms",
+                                 "n_readings", "span_s", "t_s", "n_eff", "se_ms", "se_target_met", "source"])
+                raw_writer.writerow(["i", "j", "k", "t_s", "speed_ms"])
+                for done, (i, j, position) in enumerate(plan.nodes(), 1):
                     self._check_cancel()
                     position = self.motion.move_to(position, plan.feed_mm_min, self.cancel)
                     self.notify("position", position)
                     self._sleep_interruptibly(plan.settle_s)
-                    readings = []
-                    for _ in range(plan.samples_per_point):
-                        self._check_cancel()
-                        readings.append(self.sensor.sample())
-                        self._check_cancel()
-                    reading = Measurement(
-                        speed_ms=self._mean([r.speed_ms for r in readings]),
-                        pressure_pa=self._mean([r.pressure_pa for r in readings]),
-                        temperature_c=self._mean([r.temperature_c for r in readings]),
-                    )
-                    writer.writerow([reading.timestamp, position.x_mm, position.z_mm,
-                                     reading.speed_ms, reading.pressure_pa, reading.temperature_c, self.source])
-                    f.flush()
+                    node = sample_node(self.sensor, min_n, self.cancel, min_span_s=min_span,
+                                       interval_s=BASELINE_MIN_INTERVAL_S if baseline else 0.0)
+                    n_eff = min(node.n, max(1.0, node.span_s / (2 * baseline.t_int_s))) if baseline else None
+                    se = baseline.sigma_ms / math.sqrt(n_eff) if baseline else None
+                    reading = node.summary()
+                    writer.writerow([node.timestamp, i, j, position.x_mm, position.z_mm,
+                                     node.mean_speed_ms, node.std_speed_ms, node.n,
+                                     f"{node.span_s:.4f}", f"{node.t_mid_s - t_scan0:.4f}",
+                                     n_eff, se, se <= SE_TARGET_MS if se is not None else None, self.source])
+                    for k, (r, t) in enumerate(zip(node.readings, node.times_s)):
+                        raw_writer.writerow([i, j, k, f"{t - t_scan0:.4f}", r.speed_ms])
+                    f.flush(); fr.flush()
                     self.records.append((position, reading))
                     self.notify("measurement", {"reading": reading, "position": position})
-                    self.notify("scan_progress", {"done": i, "total": total})
-            self.notify("scan_finished", {"path": str(filename.resolve()), "count": total})
+                    self.notify("scan_progress", {"done": done, "total": total})
+            self.notify("scan_finished", {"path": str(filename.resolve()), "raw_path": str(raw_filename.resolve()),
+                                          "count": total})
         except Exception:
             self.homed = False  # conservative on communication or motion failure
             raise
         finally:
             self.notify("activity", "Ready / inspect machine if stopped")
+
+    def run_baseline(self, duration_s: float):
+        """Record the sensor for duration_s at the current (homed) position; compute sigma and T_int.
+
+        The probe does not move. A sensor failure or cancel does NOT clear the homed flag,
+        because the motion state is unaffected. Raw readings go to <source>/baseline/*.csv.
+        """
+        self._require_homed()
+        if not self.sensor:
+            raise RuntimeError("Baseline needs a sensor (choose Simulation or Custom ESP32 + sensors)")
+        self.baseline_cancel.clear()
+
+        class _Either:     # stops on the baseline cancel button or on the global software hold
+            def __init__(me, a, b): me.a, me.b = a, b
+            def is_set(me): return me.a.is_set() or me.b.is_set()
+        stop = _Either(self.baseline_cancel, self.cancel)
+        folder = self.output_dir / self.source.lower() / "baseline"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ("baseline_" + datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8] + ".csv")
+        self.notify("activity", "Baseline recording")
+        self.notify("baseline_progress", {"elapsed": 0.0, "duration": duration_s})
+        try:
+            rec = record_for(self.sensor, duration_s, stop, min_interval_s=BASELINE_MIN_INTERVAL_S, max_readings=max(200_000, math.ceil(duration_s / BASELINE_MIN_INTERVAL_S) + 2),
+                             on_progress=lambda e: self.notify("baseline_progress", {"elapsed": e, "duration": duration_s}))
+            result = analyze_baseline([t - rec.times_s[0] for t in rec.times_s], rec.speeds_ms)
+            rec_n = recommend_sampling(result, SE_TARGET_MS)
+            with path.open("w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["k", "t_s", "speed_ms"])
+                for k, (r, t) in enumerate(zip(rec.readings, rec.times_s)):
+                    w.writerow([k, f"{t - rec.times_s[0]:.6f}", r.speed_ms])
+            self.baseline = (result, rec_n)
+            self.notify("baseline_finished", {"result": result, "recommendation": rec_n, "path": str(path.resolve())})
+        finally:
+            self.notify("activity", "Ready")
+
+    def request_cancel(self):
+        """Stop a running baseline (soft, thread-safe). Machine state and homing are untouched."""
+        self.baseline_cancel.set()
 
     def run_dry_scan(self, plan: ScanPlan):
         """Traverse the grid without sampling, creating CSVs or plotting data."""
@@ -210,11 +272,6 @@ class WindTunnelController:
         while time.monotonic() < end:
             self._check_cancel()
             time.sleep(min(0.05, end - time.monotonic()))
-
-    @staticmethod
-    def _mean(values):
-        nums = [x for x in values if x is not None and math.isfinite(x)]
-        return sum(nums)/len(nums) if nums else None
 
     def refresh_status(self):
         self._require_motion()

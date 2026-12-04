@@ -22,24 +22,17 @@
 
 float readAirSpeed()
 {
-    // DEMO MODE
-    if (DEMO_SENSOR_MODE)
-    {
-        return 0.0;
-    }
+    if (DEMO_SENSOR_MODE) return 0.0f;
+    if (AIR_SPEED_SENSOR_PIN < 0) return NAN;
 
-    // SAFETY CHECK
-    if (AIR_SPEED_SENSOR_PIN < 0)
-    {
-        return NAN;
-    }
-
-    // READ SENSOR VOLTAGE
-    float voltage =
-        analogReadMilliVolts(AIR_SPEED_SENSOR_PIN) / 1000.0f;
-
-    // TEMPORARY: Return voltage until calibration is implemented
-    return voltage;
+    // One ADC conversion per MEASURE; node/baseline sampling is on the PC.
+    const float adcV = analogReadMilliVolts(AIR_SPEED_SENSOR_PIN) / 1000.0f;
+    const float U = adcV * VOLTAGE_DIVIDER_RATIO;
+    const float q = (U - FS7_U0_V) * (U + FS7_U0_V) /
+                    (FS7_K * FS7_U0_V * FS7_U0_V);
+    // Below the fitted zero-flow offset the fractional power is undefined.
+    // Report zero, not a negative or complex velocity (check offset in tests).
+    return q <= 0.0f ? 0.0f : powf(q, 1.0f / FS7_N);
 }
 
 

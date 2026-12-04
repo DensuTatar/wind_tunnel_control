@@ -3,7 +3,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol, Callable
 import threading
-from machine_settings import X_MIN, X_MAX, Z_MIN, Z_MAX, MAX_FEED
+from machine_settings import X_MIN, X_MAX, Z_MIN, Z_MAX, MAX_FEED, INITIAL_FEED
+from measurement_settings import SETTLE_S, READINGS_PER_NODE
 
 
 @dataclass(frozen=True)
@@ -50,9 +51,9 @@ class ScanPlan:
     z_end: float
     nx: int
     nz: int
-    settle_s: float = 2.0
-    samples_per_point: int = 5
-    feed_mm_min: float = 400.0
+    settle_s: float = SETTLE_S
+    samples_per_point: int = READINGS_PER_NODE
+    feed_mm_min: float = INITIAL_FEED
 
     def validate(self, limits: MachineLimits) -> None:
         if self.nx < 2 or self.nz < 2 or self.nx > 51 or self.nz > 51:
@@ -67,12 +68,17 @@ class ScanPlan:
         if not 1 <= self.feed_mm_min <= MAX_FEED:
             raise ValueError(f"Requested feed must be 1–{MAX_FEED:g} mm/min")
 
-    def points(self):
+    def nodes(self):
+        """Serpentine order; yields (i, j, Position): i = X index, j = Z index, both from 0."""
         xs = [self.x_start + (self.x_end-self.x_start)*i/(self.nx-1) for i in range(self.nx)]
         zs = [self.z_start + (self.z_end-self.z_start)*j/(self.nz-1) for j in range(self.nz)]
         for j, z in enumerate(zs):
-            for x in (xs if j % 2 == 0 else xs[::-1]):
-                yield Position(x, z)
+            for i in (range(self.nx) if j % 2 == 0 else range(self.nx-1, -1, -1)):
+                yield i, j, Position(xs[i], z)
+
+    def points(self):
+        for _, _, position in self.nodes():
+            yield position
 
 
 class MotionPort(Protocol):

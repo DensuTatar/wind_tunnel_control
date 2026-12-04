@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (
 )
 import pyqtgraph as pg
 
-from backend import WindTunnelController, ScanPlan, MachineLimits
+from measurement_settings import BASELINE_DEFAULT_S, SE_TARGET_MS
+from backend import WindTunnelController, ScanPlan, MachineLimits, GridSpec
 
 
 STYLE = """
@@ -188,16 +189,30 @@ class MainWindow(QMainWindow):
     def make_scan_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
+        base = QGroupBox("Baseline (probe stays at the current position; computes sigma and T_int)")
+        bl = QGridLayout(base)
+        self.baseline_s = spin(10, 600, BASELINE_DEFAULT_S, 0, " s")
+        self.baseline_btn = button("START BASELINE", self.start_baseline)
+        self.baseline_cancel_btn = button("Cancel baseline", self.cancel_baseline)
+        self.baseline_progress = QProgressBar(); self.baseline_progress.setValue(0)
+        self.baseline_result = QLabel("No baseline yet. Home first, then start the baseline.")
+        self.baseline_result.setWordWrap(True)
+        bl.addWidget(QLabel("Duration"), 0, 0); bl.addWidget(self.baseline_s, 0, 1)
+        bl.addWidget(self.baseline_btn, 0, 2); bl.addWidget(self.baseline_cancel_btn, 0, 3)
+        bl.addWidget(self.baseline_progress, 1, 0, 1, 4); bl.addWidget(self.baseline_result, 2, 0, 1, 4)
+        layout.addWidget(base)
         box = QGroupBox("Scan grid (serpentine order)")
         grid = QGridLayout(box)
-        self.x_start = spin(self.controller.limits.x_min, self.controller.limits.x_max, self.controller.limits.x_min, 1, " mm")
-        self.x_end = spin(self.controller.limits.x_min, self.controller.limits.x_max, min(self.controller.limits.x_min+5, self.controller.limits.x_max), 1, " mm")
-        self.z_start = spin(self.controller.limits.z_min, self.controller.limits.z_max, self.controller.limits.z_min, 1, " mm")
-        self.z_end = spin(self.controller.limits.z_min, self.controller.limits.z_max, min(self.controller.limits.z_min+5, self.controller.limits.z_max), 1, " mm")
-        self.nx = QSpinBox(); self.nx.setRange(2,51); self.nx.setValue(2)
-        self.nz = QSpinBox(); self.nz.setRange(2,51); self.nz.setValue(2)
-        self.settle = spin(0,120,2,1," s")
-        self.samples = QSpinBox(); self.samples.setRange(1,100); self.samples.setValue(5)
+        lim = self.controller.limits
+        coarse = GridSpec().to_scan_plan(lim)   # 14 x 13 coarse grid, centred in the travel
+        self.x_start = spin(lim.x_min, lim.x_max, coarse.x_start, 1, " mm")
+        self.x_end = spin(lim.x_min, lim.x_max, coarse.x_end, 1, " mm")
+        self.z_start = spin(lim.z_min, lim.z_max, coarse.z_start, 1, " mm")
+        self.z_end = spin(lim.z_min, lim.z_max, coarse.z_end, 1, " mm")
+        self.nx = QSpinBox(); self.nx.setRange(2,51); self.nx.setValue(coarse.nx)
+        self.nz = QSpinBox(); self.nz.setRange(2,51); self.nz.setValue(coarse.nz)
+        self.settle = spin(0,120,coarse.settle_s,1," s")
+        self.samples = QSpinBox(); self.samples.setRange(1,100); self.samples.setValue(coarse.samples_per_point)
         fields = [("X start", self.x_start), ("X end", self.x_end), ("Z start", self.z_start),
                   ("Z end", self.z_end), ("X points", self.nx), ("Z points", self.nz),
                   ("Settle", self.settle), ("Samples / point", self.samples)]
@@ -207,7 +222,7 @@ class MainWindow(QMainWindow):
             grid.addWidget(QLabel(label), row, col)
             grid.addWidget(entry, row, col+1)
         layout.addWidget(box)
-        self.point_count = QLabel("4 points")
+        self.point_count = QLabel(f"{self.nx.value()*self.nz.value()} points")
         for ctrl in (self.nx, self.nz):
             ctrl.valueChanged.connect(lambda: self.point_count.setText(f"{self.nx.value()*self.nz.value()} points"))
         layout.addWidget(self.point_count)
@@ -323,6 +338,16 @@ class MainWindow(QMainWindow):
                         self.settle.value(), self.samples.value(), self.feed.value())
         self.run_task("Scan", self.controller.run_scan, plan)
 
+    def start_baseline(self):
+        if not self.is_armed():
+            return
+        self.baseline_progress.setValue(0)
+        self.run_task("Baseline", self.controller.run_baseline, self.baseline_s.value())
+
+    def cancel_baseline(self):
+        self.controller.request_cancel()
+        self.log("Baseline cancel requested.")
+
     def hold(self):
         if not self.connected:
             return
@@ -348,6 +373,9 @@ class MainWindow(QMainWindow):
         self.home_btn.setEnabled(available and self.motion_enabled)
         self.move_btn.setEnabled(available and self.homed and self.motion_enabled)
         self.scan_btn.setEnabled(available and self.homed and self.motion_enabled)
+        self.baseline_btn.setEnabled(available and self.homed and self.sensor_active)
+        self.baseline_s.setEnabled(not self.busy)
+        self.baseline_cancel_btn.setEnabled(self.busy and self.activity.text().startswith("Baseline"))
         self.measure_btn.setEnabled(available and self.sensor_active)
         self.status_btn.setEnabled(available)
         self.hold_btn.setEnabled(self.connected)
@@ -360,6 +388,7 @@ class MainWindow(QMainWindow):
                 break
             if kind == "connected":
                 self.connected = True
+                self.baseline_result.setText("No baseline yet. Home first, then start the baseline.")
                 self.homed = False
                 self.sensor_active = data["sensor"]
                 self.motion_enabled = data["motion_enabled"]
@@ -398,6 +427,19 @@ class MainWindow(QMainWindow):
             elif kind == "scan_progress":
                 self.progress.setMaximum(data["total"])
                 self.progress.setValue(data["done"])
+            elif kind == "baseline_progress":
+                self.baseline_progress.setMaximum(max(1, int(data["duration"] * 10)))
+                self.baseline_progress.setValue(int(data["elapsed"] * 10))
+            elif kind == "baseline_finished":
+                r, rec = data["result"], data["recommendation"]
+                self.baseline_progress.setValue(self.baseline_progress.maximum())
+                self.baseline_result.setText(
+                    f"{r.n} readings in {r.duration_s:.0f} s ({r.fs_hz:.0f} Hz).  mean {r.mean_ms:.3f} m/s,  "
+                    f"sigma {r.sigma_ms:.4f} m/s,  T_int {r.t_int_s*1000:.1f} ms.\n"
+                    f"For SE = {rec.se_target_ms} m/s a node needs T_avg = {rec.t_avg_s:.2f} s "
+                    f"(about {rec.n_readings} readings). Scan automatically enforces this duration; "
+                    f"Samples / point is a minimum.")
+                self.log("Baseline complete: " + data["path"])
             elif kind == "scan_finished":
                 self.output.setText(f"Saved {data['count']} points to {data['path']}")
                 self.log("Scan complete: " + data["path"])
