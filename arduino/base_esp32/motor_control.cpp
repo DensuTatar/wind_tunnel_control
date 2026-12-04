@@ -76,7 +76,14 @@ bool CoreXZController::check(Phase phase,bool otherInitiallyPressed,bool& hit) {
     bool x = xMinTriggered(), z = zMinTriggered();
     if (phase == NORMAL) return (!x && !z) || fail("MIN_LIMIT");
     bool selectedX = phase == SEEK_X || phase == RELEASE_X;
-    if ((selectedX ? z : x) && !otherInitiallyPressed) return fail("OTHER_AXIS_LIMIT");
+    if ((selectedX ? z : x) && !otherInitiallyPressed) {
+        Serial.printf(
+            "DEBUG,LIMIT_ERROR,X=%d,Z=%d,SELECTED=%s\n",
+            x, z, selectedX ? "X" : "Z"
+        );
+
+        return fail("OTHER_AXIS_LIMIT");
+    }
     if (phase == SEEK_X || phase == SEEK_Z) hit = selectedX ? x : z;
     return true;
 }
@@ -95,6 +102,14 @@ bool CoreXZController::segment(long da,long db,float feed,Phase phase,bool& hit)
     float distance=hypotf(dx,dz), ds=distance/n, vmax=feed/60.0f;
     direction(MOTOR_A_DIR_PIN,da,MOTOR_A_DIR_INVERT);
     direction(MOTOR_B_DIR_PIN,db,MOTOR_B_DIR_INVERT);
+
+    Serial.printf(
+    "DEBUG,MOTORS,A=%ld,B=%ld,DIR_A=%d,DIR_B=%d\n",
+    da, db,
+    digitalRead(MOTOR_A_DIR_PIN),
+    digitalRead(MOTOR_B_DIR_PIN)
+    );
+
     if (!waitUs(DIR_SETUP_US)) return false;
     long ea=0,eb=0;
     for (long i=0;i<n;++i) {
@@ -142,9 +157,20 @@ bool CoreXZController::homeAxis(bool xAxis) {
     bool hit=false;
 
     auto pressed=[&](){return xAxis?xMinTriggered():zMinTriggered();};
+
     auto pullOff=[&](){
-        if (!axisSegment(xAxis,HOME_PULLOFF_MM,HOME_FEED_MM_MIN,release,hit)) return false;
-        if (!waitUs(HOME_SETTLE_MS*1000UL)) return false;
+
+        Serial.printf("DEBUG,%s,PULLOFF_STARTED\n", axis);
+
+        if (!axisSegment(xAxis,HOME_PULLOFF_MM,
+                        HOME_FEED_MM_MIN,release,hit))
+            return false;
+
+        Serial.printf("DEBUG,%s,PULLOFF_COMPLETED\n", axis);
+
+        if (!waitUs(HOME_SETTLE_MS*1000UL))
+            return false;
+
         return !pressed() || fail("SWITCH_DID_NOT_RELEASE");
     };
     Serial.printf("DEBUG,%s,HOMING_STARTED\n", axis);
@@ -158,6 +184,7 @@ bool CoreXZController::homeAxis(bool xAxis) {
 
     if (!axisSegment(xAxis,-(maxTravel+HOME_PULLOFF_MM),HOME_SEEK_MM_MIN,seek,hit)) return false;
     if (!hit) return fail("HOME_SWITCH_NOT_FOUND");
+    Serial.printf("DEBUG,%s,COARSE_SWITCH_HIT\n", axis);
     if (!waitUs(HOME_SETTLE_MS*1000UL)) return false;
     if (!pressed()) return fail("UNSTABLE_HOME_SWITCH");
     if (!pullOff()) return false;

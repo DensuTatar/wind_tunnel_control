@@ -19,16 +19,16 @@ constexpr int X_MIN_LIMIT_PIN = 18, Z_MIN_LIMIT_PIN = 19;
 constexpr int X_MAX_LIMIT_PIN = -1, Z_MAX_LIMIT_PIN = -1; // optional, not installed
 constexpr bool LIMIT_ACTIVE_LOW = true;
 constexpr float MAX_FEED_MM_MIN = 12400.0f;
-constexpr float DEFAULT_FEED_MM_MIN = 3000.0f;
+constexpr float DEFAULT_FEED_MM_MIN = 4000.0f;
 constexpr float ACCELERATION_MM_S2 = 600.0f;
 constexpr float HOME_SEEK_MM_MIN = 1000.0f, HOME_FEED_MM_MIN = 300.0f;
-constexpr float HOME_PULLOFF_MM = 2.0f;
+constexpr float HOME_PULLOFF_MM = 3.0f;
 constexpr unsigned HOME_SETTLE_MS = 250;
 constexpr unsigned STEP_PULSE_US = 10, DIR_SETUP_US = 1000;
 constexpr unsigned HEARTBEAT_TIMEOUT_MS = 2000; // host sends '~' while moving
 constexpr bool HEARTBEAT_ENABLED = false;
 // No ENA toggling: drivers remain enabled/holding. Mechanically secure vertical load.
 // Real sensor GPIOs/calibration remain unassigned until verified electrically.
-constexpr int AIR_SPEED_SENSOR_PIN = -1, PRESSURE_SENSOR_PIN = -1, TEMPERATURE_SENSOR_PIN = -1;
+constexpr int AIR_SPEED_SENSOR_PIN = 34, PRESSURE_SENSOR_PIN = -1, TEMPERATURE_SENSOR_PIN = -1;
 constexpr float VOLTAGE_DIVIDER_RATIO = 5.0f; // placeholder, NOT a wiring recommendation
 constexpr bool DEMO_SENSOR_MODE = false;

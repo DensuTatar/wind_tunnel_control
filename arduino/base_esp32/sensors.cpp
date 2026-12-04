@@ -22,53 +22,24 @@
 
 float readAirSpeed()
 {
-    // --------------------------------------------------------
     // DEMO MODE
-    // --------------------------------------------------------
-
     if (DEMO_SENSOR_MODE)
     {
         return 0.0;
     }
 
-
-    // --------------------------------------------------------
     // SAFETY CHECK
-    // --------------------------------------------------------
-
     if (AIR_SPEED_SENSOR_PIN < 0)
     {
-        // GPIO has not yet been assigned.
         return NAN;
     }
 
+    // READ SENSOR VOLTAGE
+    float voltage =
+        analogReadMilliVolts(AIR_SPEED_SENSOR_PIN) / 1000.0f;
 
-    // --------------------------------------------------------
-    // TODO: REAL AIR-SPEED SENSOR
-    // --------------------------------------------------------
-    //
-    // Eventually this function should:
-    //
-    // 1. Read the raw sensor signal
-    //
-    // 2. Convert the ADC reading to voltage
-    //
-    // 3. Correct for the voltage divider
-    //
-    //       V_sensor =
-    //       V_ESP32 * VOLTAGE_DIVIDER_RATIO
-    //
-    // 4. Apply the air-speed calibration equation
-    //
-    //       U = f(V_sensor)
-    //
-    // 5. Return air speed in m/s
-    //
-    // The exact ADC conversion and calibration equation
-    // depend on the final selected sensor.
-
-
-    return NAN;
+    // TEMPORARY: Return voltage until calibration is implemented
+    return voltage;
 }
 
 
