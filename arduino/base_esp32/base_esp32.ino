@@ -12,7 +12,7 @@ bool overflow=false;
 
 void setup() {
     motion.begin();
-    analogSetPinAttenuation(AIR_SPEED_SENSOR_PIN, ADC_11db);
+    if (AIR_SPEED_SENSOR_PIN >= 0) analogSetPinAttenuation(AIR_SPEED_SENSOR_PIN, ADC_11db);
     Serial.begin(115200);
     Serial.println("READY,WINDTUNNEL_CUSTOM_V2");
 }

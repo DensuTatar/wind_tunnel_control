@@ -13,6 +13,10 @@ class Position:
     z_mm: float
 
 
+class SensorTimeout(RuntimeError):
+    """No MEASURE reply in time. The serial link was resynchronised, so the session is still usable."""
+
+
 @dataclass(frozen=True)
 class Measurement:
     speed_ms: float

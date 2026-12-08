@@ -10,3 +10,4 @@ MAX_READINGS_PER_NODE = 10000  # explicit UI/backend cap; larger recommendations
 SE_TARGET_MS = 0.1      # required accuracy of a node value [m/s]; sizes the averaging time (T_avg)
 BASELINE_DEFAULT_S = 60.0         # default length of the baseline recording [s]
 BASELINE_MIN_INTERVAL_S = 0.001   # fastest reading rate during the baseline (1 kHz cap; real hardware is slower)
+SENSOR_REPLY_TIMEOUT_S = 0.5   # a MEASURE reply normally takes ~10 ms; later than this the node is skipped (SENSOR_FAILED)

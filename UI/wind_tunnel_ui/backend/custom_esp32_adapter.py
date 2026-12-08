@@ -2,8 +2,9 @@
 import math
 import threading
 import time
-from .contracts import MachineStatus, Measurement, Position
+from .contracts import MachineStatus, Measurement, Position, SensorTimeout
 from machine_settings import X_MAX, Z_MAX, MAX_FEED
+from measurement_settings import SENSOR_REPLY_TIMEOUT_S
 
 class CustomESP32:
     def __init__(self, port, serial_factory=None, boot_wait=2.0):
@@ -64,7 +65,7 @@ class CustomESP32:
             if self.ser.write(data) != len(data):
                 raise IOError('Incomplete serial write')
 
-    def _ask(self, command, expected, timeout=3.0, cancelled=None, moving=False):
+    def _ask(self, command, expected, timeout=3.0, cancelled=None, moving=False, soft=False):
         with self._transaction:
             if self._broken:
                 raise RuntimeError('Serial session uncertain; disconnect and reconnect before retrying')
@@ -101,10 +102,44 @@ class CustomESP32:
                 if moving:
                     self.homed=False; self.position=None
                 raise
+            except TimeoutError:
+                # soft (read-only, machine standing still): resync the link and keep the session and homing.
+                if soft and self._resync():
+                    raise SensorTimeout('No '+expected+' reply; link resynchronised')
+                self._broken=True
+                self.feed_hold()
+                raise
             except Exception:
                 self._broken=True
                 self.feed_hold()
                 raise
+
+    def _resync(self, timeout=1.0):
+        """Drop old input, send PING and wait for its answer.
+
+        The firmware answers in order, so anything that arrives before the PING answer is a late
+        reply to an earlier command and is discarded. Returns False if the link does not answer.
+        """
+        try:
+            self.ser.reset_input_buffer()
+            self._buffer.clear()
+            self._send(b'PING\n')
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                chunk = self.ser.readline()
+                if not chunk:
+                    continue
+                self._buffer.extend(chunk)
+                while b'\n' in self._buffer:
+                    raw, _, tail = self._buffer.partition(b'\n'); self._buffer = bytearray(tail)
+                    if raw.decode('ascii', 'replace').strip().split(',')[:2] == ['OK', 'PONG']:
+                        self._buffer.clear()
+                        return True
+                if len(self._buffer) > 4096:
+                    self._buffer.clear()
+        except Exception:
+            return False
+        return False
 
     def _position(self, fields):
         if len(fields)!=3:
@@ -154,7 +189,7 @@ class CustomESP32:
             self._send(b'!')
 
     def read_measurement(self):
-        fields=self._ask('MEASURE','MEASURE')
+        fields=self._ask('MEASURE','MEASURE', timeout=SENSOR_REPLY_TIMEOUT_S, soft=True)
         if len(fields)!=3:
             raise ValueError('Malformed measurement response')
         values=[None if field=='NA' else float(field) for field in fields]

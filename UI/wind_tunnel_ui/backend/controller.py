@@ -1,11 +1,12 @@
 """Application service: GUI knows only these methods and emitted events."""
 import csv
 import math
-from datetime import datetime
+from datetime import datetime, timezone
+import json
 from pathlib import Path
 import threading
 import time
-from .contracts import Position, MachineLimits, ScanPlan
+from .contracts import Position, MachineLimits, ScanPlan, SensorTimeout
 from .simulators import SimulatedMotion, SimulatedSensor
 from .measurement.sampling import sample_node, record_for
 from .measurement.baseline import analyze_baseline, recommend_sampling
@@ -117,6 +118,14 @@ class WindTunnelController:
         self.notify("measurement", {"reading": reading, "position": pos})
         return reading
 
+    @staticmethod
+    def _baseline_summary(result, rec, source):
+        return {"timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"), "source": source,
+                "n_readings": result.n, "duration_s": result.duration_s, "fs_hz": result.fs_hz,
+                "mean_ms": result.mean_ms, "sigma_ms": result.sigma_ms, "t_int_s": result.t_int_s,
+                "se_target_ms": rec.se_target_ms, "n_eff_required": rec.n_eff_required,
+                "t_avg_s": rec.t_avg_s, "recommended_n": rec.n_readings}
+
     def run_scan(self, plan: ScanPlan):
         """Stop-and-go scan: move, settle, take plan.samples_per_point readings, repeat.
 
@@ -138,6 +147,10 @@ class WindTunnelController:
         filename = folder / (stem + ".csv")
         raw_filename = raw_folder / (stem + "_raw.csv")
         total = plan.nx * plan.nz
+        failed = 0
+        if baseline:     # sigma and T_int used for n_eff / se in this file, kept next to it for later analysis
+            (folder / (stem + "_baseline.json")).write_text(
+                json.dumps(self._baseline_summary(*self.baseline, self.source), indent=2), encoding="utf-8")
         self.notify("scan_progress", {"done": 0, "total": total})
         self.notify("activity", "Scanning")
         t_scan0 = time.perf_counter()   # t_s columns are seconds since the start of the scan
@@ -146,23 +159,35 @@ class WindTunnelController:
                  raw_filename.open("w", newline="", encoding="utf-8") as fr:
                 writer, raw_writer = csv.writer(f), csv.writer(fr)
                 writer.writerow(["timestamp", "i", "j", "x_mm", "z_mm", "speed_ms", "speed_std_ms",
-                                 "n_readings", "span_s", "t_s", "n_eff", "se_ms", "se_target_met", "source"])
+                                 "n_readings", "span_s", "t_s", "n_eff", "se_ms", "se_target_met", "source", "status"])
                 raw_writer.writerow(["i", "j", "k", "t_s", "speed_ms"])
                 for done, (i, j, position) in enumerate(plan.nodes(), 1):
                     self._check_cancel()
                     position = self.motion.move_to(position, plan.feed_mm_min, self.cancel)
                     self.notify("position", position)
                     self._sleep_interruptibly(plan.settle_s)
-                    node = sample_node(self.sensor, plan.samples_per_point, self.cancel,
-                                       interval_s=BASELINE_MIN_INTERVAL_S if baseline else 0.0)
+                    try:
+                        node = sample_node(self.sensor, plan.samples_per_point, self.cancel,
+                                           interval_s=BASELINE_MIN_INTERVAL_S if baseline else 0.0)
+                    except SensorTimeout:
+                        node = None      # skip this node (partial readings are discarded), flag it, carry on
                     self._check_cancel()
+                    if node is None:
+                        failed += 1
+                        writer.writerow([datetime.now(timezone.utc).isoformat(timespec="milliseconds"), i, j,
+                                         position.x_mm, position.z_mm, "", "", 0, "",
+                                         f"{time.perf_counter() - t_scan0:.4f}", "", "", "", self.source, "SENSOR_FAILED"])
+                        f.flush()
+                        self.notify("node_failed", {"i": i, "j": j, "position": position})
+                        self.notify("scan_progress", {"done": done, "total": total})
+                        continue
                     n_eff = min(node.n, max(1.0, node.span_s / (2 * baseline.t_int_s))) if baseline else None
                     se = baseline.sigma_ms / math.sqrt(n_eff) if baseline else None
                     reading = node.summary()
                     writer.writerow([node.timestamp, i, j, position.x_mm, position.z_mm,
                                      node.mean_speed_ms, node.std_speed_ms, node.n,
                                      f"{node.span_s:.4f}", f"{node.t_mid_s - t_scan0:.4f}",
-                                     n_eff, se, se <= SE_TARGET_MS if se is not None else None, self.source])
+                                     n_eff, se, se <= SE_TARGET_MS if se is not None else None, self.source, "OK"])
                     for k, (r, t) in enumerate(zip(node.readings, node.times_s)):
                         raw_writer.writerow([i, j, k, f"{t - t_scan0:.4f}", r.speed_ms])
                     f.flush(); fr.flush()
@@ -170,7 +195,7 @@ class WindTunnelController:
                     self.notify("measurement", {"reading": reading, "position": position})
                     self.notify("scan_progress", {"done": done, "total": total})
             self.notify("scan_finished", {"path": str(filename.resolve()), "raw_path": str(raw_filename.resolve()),
-                                          "count": total})
+                                          "count": total, "failed": failed})
         except Exception:
             self.homed = False  # conservative on communication or motion failure
             raise
@@ -208,7 +233,10 @@ class WindTunnelController:
                 for k, (r, t) in enumerate(zip(rec.readings, rec.times_s)):
                     w.writerow([k, f"{t - rec.times_s[0]:.6f}", r.speed_ms])
             self.baseline = (result, rec_n)
-            self.notify("baseline_finished", {"result": result, "recommendation": rec_n, "path": str(path.resolve())})
+            summary_path = path.with_suffix(".json")
+            summary_path.write_text(json.dumps(self._baseline_summary(result, rec_n, self.source), indent=2), encoding="utf-8")
+            self.notify("baseline_finished", {"result": result, "recommendation": rec_n, "path": str(path.resolve()),
+                                              "summary_path": str(summary_path.resolve())})
         finally:
             self.notify("activity", "Ready")
 

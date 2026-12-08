@@ -14,13 +14,18 @@ class FakeSerial:
     def __init__(self, mode='DEMO', enabled=True):
         self.mode=mode; self.enabled=enabled; self.pos=None; self.writes=[]
         self.rx=queue.Queue(); self.closed=False; self.defer=False
+        self.drop_measure_at=set(); self.measure_n=0; self.late=None; self.no_ping=False
     def reset_input_buffer(self): pass
     def write(self,data):
         self.writes.append(data)
         cmd=data.decode().strip()
         if cmd=='!': self.pos=None; return len(data)
         if cmd=='~': return len(data)
-        if cmd=='PING': r='OK,PONG,WINDTUNNEL_CUSTOM_V2'
+        if cmd=='PING':
+            if self.late:    # a late reply to an earlier command arrives ahead of the PING answer, as on the real link
+                self.rx.put((self.late+'\n').encode()); self.late=None
+            if self.no_ping: return len(data)
+            r='OK,PONG,WINDTUNNEL_CUSTOM_V2'
         elif cmd=='CAPS': r='OK,CAPS,'+('ENABLED' if self.enabled else 'LOCKED')+',344.0,310.0,12400.0'
         elif cmd=='MODE': r='OK,MODE,'+self.mode
         elif cmd=='HOME':
@@ -30,7 +35,10 @@ class FakeSerial:
             if self.defer: return len(data)
             _,x,z,f=cmd.split(','); self.pos=(float(x),float(z)); r=f'OK,MOVE,{x},{z},HOMED'
         elif cmd=='POS': r='OK,POS,NA,NA,UNHOMED' if self.pos is None else f'OK,POS,{self.pos[0]},{self.pos[1]},HOMED'
-        elif cmd=='MEASURE': r='OK,MEASURE,0,NA,NA' if self.mode=='DEMO' else 'ERR,AIR_SPEED_NOT_IMPLEMENTED_OR_UNAVAILABLE'
+        elif cmd=='MEASURE' and self.measure_n+1 in self.drop_measure_at:
+            self.measure_n+=1; self.late='OK,MEASURE,99,NA,NA'; return len(data)
+        elif cmd=='MEASURE':
+            self.measure_n+=1; r='OK,MEASURE,0,NA,NA' if self.mode=='DEMO' else 'ERR,AIR_SPEED_NOT_IMPLEMENTED_OR_UNAVAILABLE'
         else: r='ERR,UNKNOWN'
         # Split reply to verify partial-line assembly.
         self.rx.put(r[:5].encode()); self.rx.put((r[5:]+'\n').encode()); return len(data)

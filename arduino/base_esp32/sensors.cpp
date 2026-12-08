@@ -25,22 +25,29 @@ float readAirSpeed()
     if (DEMO_SENSOR_MODE) return 0.0f;
     if (AIR_SPEED_SENSOR_PIN < 0) return NAN;
 
-    // One ADC conversion per MEASURE; node/baseline sampling is on the PC.
-    const float adcV = analogReadMilliVolts(AIR_SPEED_SENSOR_PIN) / 1000.0f;
+    // One MEASURE = SENSOR_ADC_OVERSAMPLE quick ADC conversions, averaged.
+    // The ADC noise is random from sample to sample, so averaging N of them cuts it by ~sqrt(N).
+    // Millivolts are summed as integers and divided as a float, so the average keeps sub-mV resolution.
+    // The PC still takes the n readings per node/baseline on top of this.
+    uint32_t sumMilliVolts = 0;
+    for (int i = 0; i < SENSOR_ADC_OVERSAMPLE; i++)
+    {
+        sumMilliVolts += analogReadMilliVolts(AIR_SPEED_SENSOR_PIN);
+    }
+    const float adcV = (float(sumMilliVolts) / SENSOR_ADC_OVERSAMPLE) / 1000.0f;
     const float U = adcV * VOLTAGE_DIVIDER_RATIO;
     const float q = (U - FS7_U0_V) * (U + FS7_U0_V) /
                     (FS7_K * FS7_U0_V * FS7_U0_V);
     // Below the fitted zero-flow offset the fractional power is undefined.
-    // Report zero, not a negative or complex velocity (check offset in tests).
-    const float velocity =
-    q <= 0.0f ? 0.0f : powf(q, 1.0f / FS7_N);
+    // Report zero, not a negative or complex velocity.
+    const float velocity = q <= 0.0f ? 0.0f : powf(q, 1.0f / FS7_N);
 
-Serial.printf(
-    "DEBUG,SENSOR,ADC_V=%.6f,U=%.6f,Q=%.6f,V=%.6f\n",
-    adcV, U, q, velocity
-);
+    if (DEBUG_SENSOR_SERIAL)
+    {
+        Serial.printf("DEBUG,SENSOR,ADC_V=%.6f,U=%.6f,Q=%.6f,V=%.6f\n", adcV, U, q, velocity);
+    }
 
-return velocity;
+    return velocity;
 }
 
 

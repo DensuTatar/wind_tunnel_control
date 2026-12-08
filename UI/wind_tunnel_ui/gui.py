@@ -223,7 +223,7 @@ class MainWindow(QMainWindow):
             grid.addWidget(QLabel(label), row, col)
             grid.addWidget(entry, row, col+1)
         self.use_recommendation_btn = button("Use recommendation", self.use_recommended_samples, "soft")
-        self.reset_samples_btn = button("Reset to 5", lambda: self.samples.setValue(READINGS_PER_NODE), "soft")
+        self.reset_samples_btn = button(f"Reset to {READINGS_PER_NODE}", lambda: self.samples.setValue(READINGS_PER_NODE), "soft")
         self.sampling_note = QLabel("Exactly the selected N readings are taken at each point.")
         self.sampling_note.setWordWrap(True)
         grid.addWidget(self.use_recommendation_btn, 4, 0, 1, 2)
@@ -471,11 +471,15 @@ class MainWindow(QMainWindow):
                     f"sigma {r.sigma_ms:.4f} m/s,  T_int {r.t_int_s*1000:.1f} ms.\n"
                     f"For SE = {rec.se_target_ms} m/s: N_eff required = {rec.n_eff_required:.2f}, "
                     f"recommended N = {rec.n_readings:,} raw readings (T_avg ~ {rec.t_avg_s:.2f} s). "
-                    "Advisory only; your selected readings / point are unchanged.")
+                    "Advisory only; your selected readings / point are unchanged. "
+                    "This baseline stays valid for the whole coarse sweep; repeat it if the tunnel speed changes.")
                 self.update_sampling_note()
                 self.log("Baseline complete: " + data["path"])
+            elif kind == "node_failed":
+                self.log(f"Node ({data['i']}, {data['j']}) skipped: sensor timeout (flagged SENSOR_FAILED).")
             elif kind == "scan_finished":
-                self.output.setText(f"Saved {data['count']} points to {data['path']}")
+                skipped = f" ({data['failed']} skipped, SENSOR_FAILED)" if data.get("failed") else ""
+                self.output.setText(f"Saved {data['count']} points{skipped} to {data['path']}")
                 self.log("Scan complete: " + data["path"])
             elif kind == "dry_scan_finished":
                 self.output.setText(f"Completed {data['count']} movement-only points. No sensor data saved.")
