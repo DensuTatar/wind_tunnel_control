@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(['g++','-std=c++11','-Wall','-Wextra','-Werror','-I',d,'-x','c++','-fsyntax-only',str(build/'base_esp32.ino'),str(build/'motor_control.cpp'),str(build/'sensors.cpp')],check=True)
     subprocess.run(['g++','-std=c++11','-Wall','-Wextra','-Werror','-I',d,str(build/'test_sensor.cpp'),str(build/'sensors.cpp'),'-o',str(build/'sensor_test')],check=True)
     subprocess.run([str(build/'sensor_test')],check=True)
-    print('FS7 calibration host test passed')
+    print('FS7 raw-voltage host test passed')
     base=(build/'config.h').read_text()
     def setflag(text,name,value):
         import re

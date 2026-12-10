@@ -14,7 +14,7 @@ void setup() {
     motion.begin();
     if (AIR_SPEED_SENSOR_PIN >= 0) analogSetPinAttenuation(AIR_SPEED_SENSOR_PIN, ADC_11db);
     Serial.begin(115200);
-    Serial.println("READY,WINDTUNNEL_CUSTOM_V2");
+    Serial.println("READY,WINDTUNNEL_CUSTOM_V3");
 }
 void position(const char* type) {
     Serial.print("OK,"); Serial.print(type); Serial.print(',');
@@ -28,7 +28,7 @@ bool number(const char* s,float& out) {
     char* end; out=strtof(s,&end); return end!=s && *end=='\0' && isfinite(out);
 }
 void command(char* cmd) {
-    if (!strcmp(cmd,"PING")) Serial.println("OK,PONG,WINDTUNNEL_CUSTOM_V2");
+    if (!strcmp(cmd,"PING")) Serial.println("OK,PONG,WINDTUNNEL_CUSTOM_V3");
     else if (!strcmp(cmd,"MODE")) Serial.println(DEMO_SENSOR_MODE?"OK,MODE,DEMO":"OK,MODE,REAL");
     else if (!strcmp(cmd,"CAPS")) {
         Serial.print("OK,CAPS,"); Serial.print(MOTION_ENABLED?"ENABLED":"LOCKED");
@@ -47,6 +47,7 @@ void command(char* cmd) {
         if (!number(x,xv)||!number(z,zv)||(f&&!number(f,feed))) { error("MOVE_FORMAT"); return; }
         if (motion.moveTo(xv,zv,feed)) position("MOVE"); else error(motion.error());
     } else if (!strcmp(cmd,"MEASURE")) {
+        // First field is the raw FS7 output voltage in V (not m/s); the PC converts it.
         float u,p,t; readAll(u,p,t);
         // The UI can display demo values, but unavailable real readings are NA.
         if (!isfinite(u)) { error("AIR_SPEED_NOT_IMPLEMENTED_OR_UNAVAILABLE"); return; }

@@ -43,6 +43,16 @@ class NodeSample:
         return statistics.stdev(self.speeds_ms) if self.n > 1 else None
 
     @property
+    def voltages_v(self) -> tuple:
+        """Raw sensor voltage of each reading (None where the source has no voltage)."""
+        return tuple(r.voltage_v for r in self.readings)
+
+    @property
+    def mean_voltage_v(self):
+        """Mean of the raw voltages; None if the source reports none."""
+        return _mean(self.voltages_v)
+
+    @property
     def mean_pressure_pa(self):
         return _mean(r.pressure_pa for r in self.readings)
 
@@ -70,7 +80,8 @@ class NodeSample:
 
     def summary(self) -> Measurement:
         """Mean values as one Measurement (what the GUI and the CSV summary show)."""
-        return Measurement(self.mean_speed_ms, self.mean_pressure_pa, self.mean_temperature_c, self.timestamp)
+        return Measurement(self.mean_speed_ms, self.mean_pressure_pa, self.mean_temperature_c, self.timestamp,
+                           voltage_v=self.mean_voltage_v)
 
 
 def _wait_until(due, cancelled, clock, sleep):

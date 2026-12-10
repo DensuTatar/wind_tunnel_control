@@ -3,6 +3,7 @@ import math
 import threading
 import time
 from .contracts import Position, Measurement, MachineStatus
+from .measurement.fs7 import speed_to_voltage
 
 
 class SimulatedMotion:
@@ -73,4 +74,5 @@ class SimulatedSensor:
         self.n += 1
         pos = self.motion.position
         velocity = 11.5 + 1.6 * math.sin(pos.x_mm / 95.0) - 0.75 * math.cos(pos.z_mm / 105.0) + 0.09 * math.sin(self.n * 0.8)
-        return Measurement(round(velocity, 3), round(0.5 * 1.2 * velocity**2, 2), 22.0)
+        velocity = round(velocity, 3)
+        return Measurement(velocity, round(0.5 * 1.2 * velocity**2, 2), 22.0, voltage_v=speed_to_voltage(velocity))

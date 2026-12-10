@@ -4,12 +4,12 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from machine_settings import X_MIN, X_MAX, Z_MIN, Z_MAX, INITIAL_FEED, MAX_FEED
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QGroupBox, QLabel, QPushButton, QComboBox, QLineEdit, QDoubleSpinBox,
     QSpinBox, QTabWidget, QCheckBox, QPlainTextEdit, QProgressBar, QTableWidget,
-    QTableWidgetItem, QHeaderView, QFormLayout, QMessageBox,
+    QTableWidgetItem, QHeaderView, QFormLayout, QMessageBox, QToolButton, QSizePolicy,
 )
 import pyqtgraph as pg
 
@@ -43,6 +43,10 @@ QPlainTextEdit, QTableWidget { background: #0f172a; border: 1px solid #374151;
 QHeaderView::section { background: #1f2937; border: 0; padding: 5px; }
 QProgressBar { border: 1px solid #475569; border-radius: 5px; text-align: center; }
 QProgressBar::chunk { background: #0d9488; }
+QToolButton#section { background: #334155; border: none; border-radius: 7px;
+                      padding: 8px 12px; font-weight: 600; text-align: left; }
+QToolButton#section:hover { background: #475569; }
+QWidget#sectionBody { background: transparent; }
 """
 
 
@@ -61,6 +65,42 @@ def button(text, callback, kind=""):
         b.setObjectName(kind)
     b.clicked.connect(callback)
     return b
+
+
+class CollapsibleSection(QWidget):
+    """A dropdown: a header button that shows or hides a body, closed by default.
+
+    The widgets inside stay alive while the body is hidden, so their values are
+    still used when the section is closed. Reused for the sweep settings now and
+    for the refinement settings later."""
+
+    def __init__(self, title, expanded=False):
+        super().__init__()
+        self.toggle = QToolButton()
+        self.toggle.setObjectName("section")
+        self.toggle.setText(title)
+        self.toggle.setCheckable(True)
+        self.toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.toggle.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.body = QWidget()
+        self.body.setObjectName("sectionBody")
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(4, 8, 4, 4)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self.toggle)
+        outer.addWidget(self.body)
+        self.toggle.toggled.connect(self.set_expanded)
+        self.toggle.setChecked(expanded)
+        self.set_expanded(expanded)
+
+    def set_expanded(self, expanded):
+        self.toggle.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+        self.body.setVisible(expanded)
+
+    def is_expanded(self):
+        return self.toggle.isChecked()
 
 
 class MainWindow(QMainWindow):
@@ -202,8 +242,15 @@ class MainWindow(QMainWindow):
         bl.addWidget(self.baseline_btn, 0, 2); bl.addWidget(self.baseline_cancel_btn, 0, 3)
         bl.addWidget(self.baseline_progress, 1, 0, 1, 4); bl.addWidget(self.baseline_result, 2, 0, 1, 4)
         layout.addWidget(base)
-        box = QGroupBox("Scan grid (serpentine order)")
-        grid = QGridLayout(box)
+        box = QGroupBox("Coarse sweep (serpentine order; the default settings run a full automatic scan)")
+        box_layout = QVBoxLayout(box)
+        self.sweep_summary = QLabel()
+        self.sweep_summary.setWordWrap(True)
+        box_layout.addWidget(self.sweep_summary)
+        self.sweep_section = CollapsibleSection("Advanced coarse sweep settings")
+        box_layout.addWidget(self.sweep_section)
+        grid = QGridLayout()
+        self.sweep_section.body_layout.addLayout(grid)
         lim = self.controller.limits
         coarse = GridSpec().to_scan_plan(lim)   # 14 x 13 coarse grid, centred in the travel
         self.x_start = spin(lim.x_min, lim.x_max, coarse.x_start, 1, " mm")
@@ -231,10 +278,11 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.sampling_note, 5, 0, 1, 4)
         self.samples.valueChanged.connect(self.update_sampling_note)
         layout.addWidget(box)
-        self.point_count = QLabel(f"{self.nx.value()*self.nz.value()} points")
-        for ctrl in (self.nx, self.nz):
-            ctrl.valueChanged.connect(lambda: self.point_count.setText(f"{self.nx.value()*self.nz.value()} points"))
-        layout.addWidget(self.point_count)
+        for ctrl in (self.x_start, self.x_end, self.z_start, self.z_end, self.settle):
+            ctrl.valueChanged.connect(self.update_sweep_summary)
+        for ctrl in (self.nx, self.nz, self.samples):
+            ctrl.valueChanged.connect(self.update_sweep_summary)
+        self.update_sweep_summary()
         self.progress = QProgressBar()
         self.progress.setValue(0)
         layout.addWidget(self.progress)
@@ -344,6 +392,14 @@ class MainWindow(QMainWindow):
     def use_recommended_samples(self):
         if not self.busy and self.recommended_n is not None and 1 <= self.recommended_n <= MAX_READINGS_PER_NODE:
             self.samples.setValue(self.recommended_n)
+
+    def update_sweep_summary(self):
+        """One line that shows what the scan will do while the settings are closed."""
+        self.sweep_summary.setText(
+            f"{self.nx.value()} × {self.nz.value()} = {self.nx.value() * self.nz.value()} points · "
+            f"X {self.x_start.value():.1f}–{self.x_end.value():.1f} mm · "
+            f"Z {self.z_start.value():.1f}–{self.z_end.value():.1f} mm · "
+            f"settle {self.settle.value():.1f} s · N = {self.samples.value()} readings per point")
 
     def update_sampling_note(self):
         n = self.samples.value()
@@ -471,7 +527,8 @@ class MainWindow(QMainWindow):
                     f"sigma {r.sigma_ms:.4f} m/s,  T_int {r.t_int_s*1000:.1f} ms.\n"
                     f"For SE = {rec.se_target_ms} m/s: N_eff required = {rec.n_eff_required:.2f}, "
                     f"recommended N = {rec.n_readings:,} raw readings (T_avg ~ {rec.t_avg_s:.2f} s). "
-                    "Advisory only; your selected readings / point are unchanged. "
+                    "Advisory only; your selected readings / point are unchanged "
+                    "(apply it under 'Advanced coarse sweep settings' → Use recommendation). "
                     "This baseline stays valid for the whole coarse sweep; repeat it if the tunnel speed changes.")
                 self.update_sampling_note()
                 self.log("Baseline complete: " + data["path"])

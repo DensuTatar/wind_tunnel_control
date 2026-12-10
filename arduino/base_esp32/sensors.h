@@ -21,9 +21,10 @@
 // AIR SPEED
 // ------------------------------------------------------------
 //
-// Returns air speed in m/s.
+// Returns the FS7 output voltage U in volts (divider already
+// undone). The conversion to m/s is done on the PC.
 
-float readAirSpeed();
+float readAirVoltage();
 
 
 // ------------------------------------------------------------
@@ -51,10 +52,10 @@ float readTemperature();
 // Reads all available sensors in one function.
 //
 // The measured values are returned through the variables
-// speed, pressure and temperature.
+// voltage (FS7 output, V), pressure and temperature.
 
 void readAll(
-    float &speed,
+    float &voltage,
     float &pressure,
     float &temperature
 );

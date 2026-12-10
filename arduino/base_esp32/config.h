@@ -28,10 +28,10 @@ constexpr unsigned STEP_PULSE_US = 10, DIR_SETUP_US = 1000;
 constexpr unsigned HEARTBEAT_TIMEOUT_MS = 2000; // host sends '~' while moving
 constexpr bool HEARTBEAT_ENABLED = false;
 // No ENA toggling: drivers remain enabled/holding. Mechanically secure vertical load.
-// FS7 EvaKit analog output, wired through the measured 3:1 divider.
+// FS7 EvaKit analog output, wired through the measured 3:1 divider. MEASURE reports U = ADC voltage x ratio, in volts.
 constexpr int AIR_SPEED_SENSOR_PIN = 34, PRESSURE_SENSOR_PIN = -1, TEMPERATURE_SENSOR_PIN = -1;
 constexpr float VOLTAGE_DIVIDER_RATIO = 3.0f;
-constexpr int SENSOR_ADC_OVERSAMPLE = 16;     // ADC readings averaged into ONE air-speed reading (reduces ADC noise ~sqrt(16) = 4x)
+constexpr int SENSOR_ADC_OVERSAMPLE = 16;     // ADC conversions averaged into ONE voltage reading (reduces uncorrelated ADC noise ~sqrt(16) = 4x; not mains pickup)
 constexpr bool DEBUG_SENSOR_SERIAL = false;   // true: print a DEBUG,SENSOR line before every MEASURE reply (slows readings ~6 ms each)
-constexpr float FS7_U0_V = 1.5964f, FS7_K = 0.657f, FS7_N = 0.5165f;
+// FS7 calibration constants live on the PC (measurement_settings.py); the ESP32 only reports the voltage.
 constexpr bool DEMO_SENSOR_MODE = false;

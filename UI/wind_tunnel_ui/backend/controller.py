@@ -16,6 +16,11 @@ from machine_settings import MAX_FEED
 from uuid import uuid4
 
 
+def _volts(u):
+    """CSV text for a raw sensor voltage: 6 decimals (sub-mV), empty if the source has none."""
+    return "" if u is None else f"{u:.6f}"
+
+
 class WindTunnelController:
     def __init__(self, on_event, limits: MachineLimits | None = None, output_dir="measurements"):
         self.notify = on_event
@@ -159,8 +164,8 @@ class WindTunnelController:
                  raw_filename.open("w", newline="", encoding="utf-8") as fr:
                 writer, raw_writer = csv.writer(f), csv.writer(fr)
                 writer.writerow(["timestamp", "i", "j", "x_mm", "z_mm", "speed_ms", "speed_std_ms",
-                                 "n_readings", "span_s", "t_s", "n_eff", "se_ms", "se_target_met", "source", "status"])
-                raw_writer.writerow(["i", "j", "k", "t_s", "speed_ms"])
+                                 "n_readings", "span_s", "t_s", "n_eff", "se_ms", "se_target_met", "source", "status", "voltage_v"])
+                raw_writer.writerow(["i", "j", "k", "t_s", "speed_ms", "voltage_v"])
                 for done, (i, j, position) in enumerate(plan.nodes(), 1):
                     self._check_cancel()
                     position = self.motion.move_to(position, plan.feed_mm_min, self.cancel)
@@ -176,7 +181,7 @@ class WindTunnelController:
                         failed += 1
                         writer.writerow([datetime.now(timezone.utc).isoformat(timespec="milliseconds"), i, j,
                                          position.x_mm, position.z_mm, "", "", 0, "",
-                                         f"{time.perf_counter() - t_scan0:.4f}", "", "", "", self.source, "SENSOR_FAILED"])
+                                         f"{time.perf_counter() - t_scan0:.4f}", "", "", "", self.source, "SENSOR_FAILED", ""])
                         f.flush()
                         self.notify("node_failed", {"i": i, "j": j, "position": position})
                         self.notify("scan_progress", {"done": done, "total": total})
@@ -187,9 +192,10 @@ class WindTunnelController:
                     writer.writerow([node.timestamp, i, j, position.x_mm, position.z_mm,
                                      node.mean_speed_ms, node.std_speed_ms, node.n,
                                      f"{node.span_s:.4f}", f"{node.t_mid_s - t_scan0:.4f}",
-                                     n_eff, se, se <= SE_TARGET_MS if se is not None else None, self.source, "OK"])
+                                     n_eff, se, se <= SE_TARGET_MS if se is not None else None, self.source, "OK",
+                                     _volts(node.mean_voltage_v)])
                     for k, (r, t) in enumerate(zip(node.readings, node.times_s)):
-                        raw_writer.writerow([i, j, k, f"{t - t_scan0:.4f}", r.speed_ms])
+                        raw_writer.writerow([i, j, k, f"{t - t_scan0:.4f}", r.speed_ms, _volts(r.voltage_v)])
                     f.flush(); fr.flush()
                     self.records.append((position, reading))
                     self.notify("measurement", {"reading": reading, "position": position})
@@ -229,9 +235,9 @@ class WindTunnelController:
             rec_n = recommend_sampling(result, SE_TARGET_MS)
             with path.open("w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
-                w.writerow(["k", "t_s", "speed_ms"])
+                w.writerow(["k", "t_s", "speed_ms", "voltage_v"])
                 for k, (r, t) in enumerate(zip(rec.readings, rec.times_s)):
-                    w.writerow([k, f"{t - rec.times_s[0]:.6f}", r.speed_ms])
+                    w.writerow([k, f"{t - rec.times_s[0]:.6f}", r.speed_ms, _volts(r.voltage_v)])
             self.baseline = (result, rec_n)
             summary_path = path.with_suffix(".json")
             summary_path.write_text(json.dumps(self._baseline_summary(result, rec_n, self.source), indent=2), encoding="utf-8")

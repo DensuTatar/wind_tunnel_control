@@ -15,6 +15,7 @@ class FakeSerial:
         self.mode=mode; self.enabled=enabled; self.pos=None; self.writes=[]
         self.rx=queue.Queue(); self.closed=False; self.defer=False
         self.drop_measure_at=set(); self.measure_n=0; self.late=None; self.no_ping=False
+        self.voltage='0'; self.pong='WINDTUNNEL_CUSTOM_V3'   # MEASURE answers the sensor voltage in V, like the firmware
     def reset_input_buffer(self): pass
     def write(self,data):
         self.writes.append(data)
@@ -25,7 +26,7 @@ class FakeSerial:
             if self.late:    # a late reply to an earlier command arrives ahead of the PING answer, as on the real link
                 self.rx.put((self.late+'\n').encode()); self.late=None
             if self.no_ping: return len(data)
-            r='OK,PONG,WINDTUNNEL_CUSTOM_V2'
+            r='OK,PONG,'+self.pong
         elif cmd=='CAPS': r='OK,CAPS,'+('ENABLED' if self.enabled else 'LOCKED')+',344.0,310.0,12400.0'
         elif cmd=='MODE': r='OK,MODE,'+self.mode
         elif cmd=='HOME':
@@ -38,7 +39,7 @@ class FakeSerial:
         elif cmd=='MEASURE' and self.measure_n+1 in self.drop_measure_at:
             self.measure_n+=1; self.late='OK,MEASURE,99,NA,NA'; return len(data)
         elif cmd=='MEASURE':
-            self.measure_n+=1; r='OK,MEASURE,0,NA,NA' if self.mode=='DEMO' else 'ERR,AIR_SPEED_NOT_IMPLEMENTED_OR_UNAVAILABLE'
+            self.measure_n+=1; r=f'OK,MEASURE,{self.voltage},NA,NA' if self.mode=='DEMO' else 'ERR,AIR_SPEED_NOT_IMPLEMENTED_OR_UNAVAILABLE'
         else: r='ERR,UNKNOWN'
         # Split reply to verify partial-line assembly.
         self.rx.put(r[:5].encode()); self.rx.put((r[5:]+'\n').encode()); return len(data)

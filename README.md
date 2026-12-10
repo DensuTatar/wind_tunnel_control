@@ -27,7 +27,7 @@ The `reference/fluidnc-tested-config.yaml` file is the earlier tested config(3).
 
 1. Mechanically secure the vertical axis against falling, turn off the wind tunnel, isolate driver power and disconnect STEP/DIR signals from drivers before changing wiring. Verify an independent physical stop and safe vertical holding arrangement. Do not disconnect energized motor wiring. Keep exposed mains covered.
 2. In Arduino IDE, install the Espressif ESP32 board package and select the correct **ESP32 Dev Module or exact matching DevKit board**, not ESP32-C3. Open `arduino/base_esp32/base_esp32.ino` (all six sketch files must remain together). Verify/compile. Select the spare ESP32's port, then upload. Set `MOTION_ENABLED = false` in `config.h` before bench commissioning (the merged laboratory configuration preserves `true`), then compile/upload so HOME and MOVE cannot generate pulses.
-3. With the drivers isolated, open Serial Monitor at 115200 baud, Newline. Send `PING`, `CAPS`, `LIMITS`, `MODE`, `POS`. Expected PING: `OK,PONG,WINDTUNNEL_CUSTOM_V2`; CAPS: `OK,CAPS,LOCKED,344.0,310.0,12400.0`. LIMITS reports X-min,Z-min as `0` released and `1` pressed. Verify both switches individually (and both released). POS reports `NA,NA,UNHOMED`. HOME must fail while locked. Close Serial Monitor before opening the UI.
+3. With the drivers isolated, open Serial Monitor at 115200 baud, Newline. Send `PING`, `CAPS`, `LIMITS`, `MODE`, `POS`. Expected PING: `OK,PONG,WINDTUNNEL_CUSTOM_V3`; CAPS: `OK,CAPS,LOCKED,344.0,310.0,12400.0`. LIMITS reports X-min,Z-min as `0` released and `1` pressed. Verify both switches individually (and both released). POS reports `NA,NA,UNHOMED`. HOME must fail while locked. Close Serial Monitor before opening the UI.
 4. Test USB/GUI with **Custom ESP32 movement only**. Select the actual port. Connect; the UI displays MOTION LOCKED. It deliberately disables movement. For demo sensor communication change `DEMO_SENSOR_MODE` to `true`, leave motion locked, re-upload, and choose **Custom ESP32 + sensors**. Read sensor should return labelled DEMO zeros. These are not measurements. Return demo mode to false before experiments.
 
 ## Controlled motion commissioning
@@ -47,21 +47,21 @@ The GUI sends `!` to stop, and sends `~` at 250 ms intervals while waiting for H
 - Simulation: synthetic spatial velocity and pressure, independent of hardware.
 - Custom ESP32 movement only: no sensor requests or scan CSVs.
 - Custom ESP32 + sensors: one ESP32 handles motion and MEASURE over the same port. `MODE` handshake labels DEMO or REAL. Demo zeros are segregated in `measurements/demo/`; real data would go to `measurements/real/` with an explicit `source` CSV field.
-- With `DEMO_SENSOR_MODE=false`, GPIO34 is read once per MEASURE and converted to velocity using the measured 3:1 divider and supplied FS7 calibration (U0=1.5964 V, k=0.657, n=0.5165). Below the fitted zero-flow voltage, velocity is clamped to zero. Pressure and temperature remain NA. Verify the ADC voltage and calibrated range; no physical validation was performed.
+- With `DEMO_SENSOR_MODE=false`, GPIO34 is read once per MEASURE (16 ADC conversions averaged) and multiplied by the measured 3:1 divider ratio. **The ESP32 sends this raw sensor voltage U in volts; it does not convert to m/s.** The PC converts it with the supplied FS7 calibration (U0=1.5964 V, k=0.657, n=0.5165; `measurement_settings.py` and `backend/measurement/fs7.py`) and clamps speed to zero at or below U0. The raw voltage is saved in every CSV (`voltage_v`, last column). Pressure and temperature remain NA. Firmware and PC must both be V3: an old V2 firmware (which sent m/s) is refused at connect. Verify the ADC voltage and calibrated range; no physical validation was performed.
 - Manual measurements appear in Live results; automatic scans save CSV after each point (with reported coordinates, timestamp, velocity, sampling statistics and source). An interrupted scan may leave a partial CSV; do not treat it as a completed scan.
 
 ## Commands (115200 baud, ASCII newline except realtime bytes)
 
 | Request | Successful response |
 |---|---|
-| `PING` | `OK,PONG,WINDTUNNEL_CUSTOM_V2` |
+| `PING` | `OK,PONG,WINDTUNNEL_CUSTOM_V3` |
 | `CAPS` | `OK,CAPS,LOCKED,344.0,310.0,12400.0` or ENABLED |
 | `MODE` | `OK,MODE,REAL` or DEMO |
 | `LIMITS` | `OK,LIMITS,0,0` (X-min,Z-min) |
 | `HOME` | `OK,HOME,0.0000,0.0000,HOMED` |
 | `MOVE,20,30,60` | `OK,MOVE,20.0000,30.0000,HOMED` (feed mm/min) |
 | `POS` | `OK,POS,x,z,HOMED` or `OK,POS,NA,NA,UNHOMED` |
-| `MEASURE` | `OK,MEASURE,u,p,t` (NA allowed for optional sensors) |
+| `MEASURE` | `OK,MEASURE,U,p,t` — U = FS7 output voltage in **volts** (not m/s); p, t may be NA |
 | `!` | Immediate software stop request, no separate reply |
 | `~` | Heartbeat, no reply |
 

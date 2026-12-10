@@ -5,6 +5,7 @@ import time
 from .contracts import MachineStatus, Measurement, Position, SensorTimeout
 from machine_settings import X_MAX, Z_MAX, MAX_FEED
 from measurement_settings import SENSOR_REPLY_TIMEOUT_S
+from .measurement.fs7 import voltage_to_speed
 
 class CustomESP32:
     def __init__(self, port, serial_factory=None, boot_wait=2.0):
@@ -30,7 +31,7 @@ class CustomESP32:
             time.sleep(self.boot_wait)
             self.ser.reset_input_buffer()
             self._buffer.clear(); self._broken = False
-            if self._ask('PING', 'PONG') != ['WINDTUNNEL_CUSTOM_V2']:
+            if self._ask('PING', 'PONG') != ['WINDTUNNEL_CUSTOM_V3']:
                 raise RuntimeError('Wrong firmware: upload custom base_esp32 sketch (not FluidNC)')
             caps = self._ask('CAPS', 'CAPS')
             if len(caps) != 4 or caps[0] not in ('ENABLED','LOCKED') or tuple(map(float,caps[1:])) != (X_MAX,Z_MAX,MAX_FEED):
@@ -189,13 +190,16 @@ class CustomESP32:
             self._send(b'!')
 
     def read_measurement(self):
+        """MEASURE reply: OK,MEASURE,<sensor voltage U in V>,<pressure>,<temperature>.
+        The ESP32 sends the raw voltage; it is converted to m/s here."""
         fields=self._ask('MEASURE','MEASURE', timeout=SENSOR_REPLY_TIMEOUT_S, soft=True)
         if len(fields)!=3:
             raise ValueError('Malformed measurement response')
         values=[None if field=='NA' else float(field) for field in fields]
         if values[0] is None or any(v is not None and not math.isfinite(v) for v in values):
             raise ValueError('Invalid measurement')
-        return Measurement(*values)
+        voltage_v, pressure_pa, temperature_c = values
+        return Measurement(voltage_to_speed(voltage_v), pressure_pa, temperature_c, voltage_v=voltage_v)
 
 class FirmwareError(RuntimeError):
     """Explicit negative reply; no timeout or unacknowledged movement."""

@@ -23,6 +23,7 @@ class Measurement:
     pressure_pa: float | None = None
     temperature_c: float | None = None
     timestamp: str = ""
+    voltage_v: float | None = None   # raw FS7 output voltage the speed was computed from (None for sources without one)
 
     def __post_init__(self):
         if not self.timestamp:
