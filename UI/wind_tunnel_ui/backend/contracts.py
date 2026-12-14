@@ -14,7 +14,10 @@ class Position:
 
 
 class SensorTimeout(RuntimeError):
-    """No MEASURE reply in time. The serial link was resynchronised, so the session is still usable."""
+    """No MEASURE reply in time. The serial link was resynchronised, so the session is still usable.
+
+    detail (optional): what the link showed while waiting, for the event log and diagnostics file."""
+    detail = ""
 
 
 @dataclass(frozen=True)

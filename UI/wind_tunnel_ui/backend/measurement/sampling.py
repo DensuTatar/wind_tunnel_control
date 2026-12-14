@@ -131,13 +131,14 @@ def sample_node(sensor, n: int, cancelled: threading.Event | None = None, interv
 
 
 def record_for(sensor, duration_s: float, cancelled: threading.Event | None = None,
-               min_interval_s: float = 0.0, max_readings: int = 200_000, on_progress=None,
+               min_interval_s: float = 0.0, max_readings: int = 200_000, on_progress=None, on_reading=None,
                clock=time.perf_counter, sleep=time.sleep) -> NodeSample:
     """Record readings back to back for duration_s seconds (the baseline recording).
 
     The reading rate is whatever the sensor path delivers, but never faster than one reading
     per min_interval_s (this also protects against an instantaneous simulator filling the
-    memory). Stops early after max_readings. on_progress(elapsed_s) is called about every 0.5 s.
+    memory). Stops early after max_readings. on_progress(elapsed_s) is called about every 0.5 s;
+    on_reading(measurement) after every reading (live display).
     Raises InterruptedError if cancelled.
     """
     if duration_s <= 0:
@@ -152,6 +153,8 @@ def record_for(sensor, duration_s: float, cancelled: threading.Event | None = No
         if k and min_interval_s > 0:
             _wait_until(times[0] + k * min_interval_s, cancelled, clock, sleep)
         _take(sensor, readings, times, clock)
+        if on_reading is not None:
+            on_reading(readings[-1])
         if k == 0:
             stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         elapsed = times[-1] - times[0]

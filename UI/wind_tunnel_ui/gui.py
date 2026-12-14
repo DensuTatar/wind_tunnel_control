@@ -9,12 +9,13 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QGroupBox, QLabel, QPushButton, QComboBox, QLineEdit, QDoubleSpinBox,
     QSpinBox, QTabWidget, QCheckBox, QPlainTextEdit, QProgressBar, QTableWidget,
-    QTableWidgetItem, QHeaderView, QFormLayout, QMessageBox, QToolButton, QSizePolicy,
+    QTableWidgetItem, QHeaderView, QFormLayout, QMessageBox, QToolButton, QSizePolicy, QFileDialog, QScrollArea,
 )
 import pyqtgraph as pg
 
-from measurement_settings import BASELINE_DEFAULT_S, SE_TARGET_MS, READINGS_PER_NODE, MAX_READINGS_PER_NODE
-from backend import WindTunnelController, ScanPlan, MachineLimits, GridSpec
+from measurement_settings import (BASELINE_DEFAULT_S, SE_TARGET_MS, READINGS_PER_NODE, MAX_READINGS_PER_NODE,
+                                  REFINE_K, REFINE_DU_TOL_MS, REFINE_DU_INT_MS, SPOT_CHECK_FRACTION, N_MISS_MAX, D_MIN_MM)
+from backend import WindTunnelController, ScanPlan, MachineLimits, GridSpec, RefinementParams, load_sweep
 
 
 STYLE = """
@@ -103,6 +104,32 @@ class CollapsibleSection(QWidget):
         return self.toggle.isChecked()
 
 
+LIVE_PLOT_POINTS = 1500      # readings kept in the two live plots (about 9 s of a baseline at ~170 readings/s)
+
+
+class MapPlot(pg.PlotWidget):
+    """Plot whose height follows its width so the whole machine travel is always visible at equal X/Z scale.
+
+    The view range is fixed (no auto-scaling, no zoom); only the widget shape adapts, so nothing is cut off and no
+    empty space appears outside the travel."""
+
+    def __init__(self, aspect_z_over_x, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.aspect_z_over_x = aspect_z_over_x
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self.fit_height)
+
+    def fit_height(self):
+        view = self.getPlotItem().vb
+        if view.width() <= 0:
+            return
+        wanted = int(round(self.height() + (view.width() * self.aspect_z_over_x - view.height())))
+        if wanted >= 200 and abs(wanted - self.height()) >= 2:
+            self.setFixedHeight(wanted)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -117,8 +144,14 @@ class MainWindow(QMainWindow):
         self.sensor_active = False
         self.motion_enabled = False
         self.velocities = []
+        self.voltage_times = []
+        self.voltages = []
         self.times = []
         self.measurements = 0
+        self.refine_sweep_path = None      # None = the last coarse sweep of this session
+        self.live_dirty = False            # plots are redrawn once per timer tick, not once per reading
+        self.map_points = {}               # (x, z) -> {"x","z","stage","state"}; state: planned / ok / failed
+        self.map_path = []                 # visited (x, z) in visiting order
         self._build()
         self.refresh_ports()
         self.change_mode()
@@ -291,21 +324,136 @@ class MainWindow(QMainWindow):
         buttons.addWidget(self.scan_btn)
         buttons.addWidget(button("SOFTWARE HOLD / STOP", self.hold, "danger"))
         layout.addLayout(buttons)
+        layout.addWidget(self.make_refinement_box())
         self.output = QLabel("Results will be saved as timestamped CSV files under measurements/.")
         self.output.setWordWrap(True)
         layout.addWidget(self.output)
         layout.addStretch()
-        return page
+        # the tab is longer than the window when the dropdowns are open: scroll vertically instead of cutting it off
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        return scroll
+
+    def make_refinement_box(self):
+        box = QGroupBox("Refinement round 1 (extra nodes where the coarse sweep is not accurate enough)")
+        outer = QVBoxLayout(box)
+        self.refine_summary = QLabel()
+        self.refine_summary.setWordWrap(True)
+        outer.addWidget(self.refine_summary)
+        self.refine_section = CollapsibleSection("Advanced refinement settings")
+        outer.addWidget(self.refine_section)
+        grid = QGridLayout()
+        self.refine_section.body_layout.addLayout(grid)
+        self.r_k = spin(0.1, 10, REFINE_K, 2)
+        self.r_du_tol = spin(0, 100, REFINE_DU_TOL_MS, 3, " m/s")
+        self.r_du_int = spin(0, 100, REFINE_DU_INT_MS, 3, " m/s")
+        self.r_spot = spin(0, 100, SPOT_CHECK_FRACTION * 100, 1, " %")
+        self.r_miss = QSpinBox(); self.r_miss.setRange(0, 1000); self.r_miss.setValue(N_MISS_MAX)
+        self.r_dmin = spin(0, 500, D_MIN_MM, 1, " mm")
+        self.r_seed_fixed = QCheckBox("Fixed seed (otherwise a new random seed every round)")
+        self.r_seed = QSpinBox(); self.r_seed.setRange(0, 2147483647); self.r_seed.setValue(1); self.r_seed.setEnabled(False)
+        self.r_seed_fixed.toggled.connect(self.r_seed.setEnabled)
+        fields = [("k (significance factor)", self.r_k), ("ΔU_tol (corner test)", self.r_du_tol),
+                  ("ΔU_int (centre test)", self.r_du_int), ("Spot checks (share of unflagged cells)", self.r_spot),
+                  ("n_miss_max (spot-check misses allowed)", self.r_miss), ("d_min (smallest spacing)", self.r_dmin)]
+        for index, (label, entry) in enumerate(fields):
+            grid.addWidget(QLabel(label), index % 3, (index // 3) * 2)
+            grid.addWidget(entry, index % 3, (index // 3) * 2 + 1)
+        grid.addWidget(self.r_seed_fixed, 3, 0, 1, 3); grid.addWidget(self.r_seed, 3, 3)
+        self.sweep_source = QLabel()
+        self.sweep_source.setWordWrap(True)
+        grid.addWidget(QLabel("Sweep to refine"), 4, 0); grid.addWidget(self.sweep_source, 4, 1, 1, 3)
+        grid.addWidget(button("Load scan CSV…", self.choose_sweep_csv, "soft"), 5, 0, 1, 2)
+        grid.addWidget(button("Use last sweep", self.use_last_sweep, "soft"), 5, 2, 1, 1)
+        grid.addWidget(button("Reset to defaults", self.reset_refinement_defaults, "soft"), 5, 3, 1, 1)
+        note = QLabel("N readings per point, settle time and feed are NOT set here: refinement always uses the "
+                      "settings of the coarse sweep it refines, so both datasets are consistent.")
+        note.setWordWrap(True)
+        grid.addWidget(note, 6, 0, 1, 4)
+        for ctrl in (self.r_k, self.r_du_tol, self.r_du_int, self.r_spot, self.r_dmin):
+            ctrl.valueChanged.connect(self.update_refine_summary)
+        self.r_miss.valueChanged.connect(self.update_refine_summary)
+        self.r_seed.valueChanged.connect(self.update_refine_summary)
+        self.r_seed_fixed.toggled.connect(self.update_refine_summary)
+        self.refine_progress = QProgressBar(); self.refine_progress.setValue(0)
+        outer.addWidget(self.refine_progress)
+        self.refine_status = QLabel("Run a baseline and a coarse sweep first; refinement then uses that sweep.")
+        self.refine_status.setWordWrap(True)
+        outer.addWidget(self.refine_status)
+        self.refine_btn = button("START REFINEMENT (ROUND 1)", self.start_refinement)
+        outer.addWidget(self.refine_btn)
+        self.update_refine_summary()
+        return box
+
+    def refine_params(self):
+        return RefinementParams(k=self.r_k.value(), du_tol_ms=self.r_du_tol.value(), du_int_ms=self.r_du_int.value(),
+                                spot_fraction=self.r_spot.value() / 100.0, n_miss_max=self.r_miss.value(),
+                                d_min_mm=self.r_dmin.value(),
+                                seed=self.r_seed.value() if self.r_seed_fixed.isChecked() else None)
+
+    def update_refine_summary(self):
+        seed = f"seed {self.r_seed.value()}" if self.r_seed_fixed.isChecked() else "random seed"
+        self.refine_summary.setText(
+            f"k = {self.r_k.value():g} · ΔU_tol {self.r_du_tol.value():g} m/s · ΔU_int {self.r_du_int.value():g} m/s · "
+            f"spot checks {self.r_spot.value():g} % · n_miss_max {self.r_miss.value()} · d_min {self.r_dmin.value():g} mm · {seed}\n"
+            "Home, centres of flagged and spot-check cells, centre test, then the edge midpoints of the cells that fail.")
+        self.update_sweep_source()
+
+    def update_sweep_source(self):
+        path = self.refine_sweep_path or self.controller.last_sweep_path
+        if path is None:
+            self.sweep_source.setText("No coarse sweep yet in this session. Run a sweep, or load a scan CSV.")
+            return
+        origin = "loaded file" if self.refine_sweep_path else "last coarse sweep"
+        try:
+            s = load_sweep(path).settings
+            detail = f"N = {s['samples_per_point']} readings, settle {s['settle_s']:g} s, {s['nx']} × {s['nz']} nodes"
+        except Exception as exc:
+            detail = f"not usable: {exc}"
+        self.sweep_source.setText(f"{origin}: {path}\n({detail})")
+
+    def choose_sweep_csv(self):
+        start = str(self.controller.output_dir)
+        name, _ = QFileDialog.getOpenFileName(self, "Choose a coarse sweep CSV", start, "Scan CSV (scan_*.csv);;CSV (*.csv)")
+        if name:
+            self.refine_sweep_path = name
+            self.update_sweep_source()
+
+    def use_last_sweep(self):
+        self.refine_sweep_path = None
+        self.update_sweep_source()
+
+    def reset_refinement_defaults(self):
+        for ctrl, value in ((self.r_k, REFINE_K), (self.r_du_tol, REFINE_DU_TOL_MS), (self.r_du_int, REFINE_DU_INT_MS),
+                            (self.r_spot, SPOT_CHECK_FRACTION * 100), (self.r_miss, N_MISS_MAX), (self.r_dmin, D_MIN_MM)):
+            ctrl.setValue(value)
+        self.r_seed_fixed.setChecked(False)
+
+    def start_refinement(self):
+        try:        # everything that can be checked without moving: baseline, sweep file, parameters
+            sweep = self.controller.prepare_refinement(self.refine_sweep_path)
+            params = self.refine_params()
+            params.validate()
+        except Exception as exc:
+            self.log(f"Refinement not started: {exc}")
+            QMessageBox.warning(self, "Refinement not started", str(exc))
+            return
+        if not self.is_armed():
+            return
+        self.refine_progress.setValue(0)
+        self.refine_status.setText("Analysing the coarse sweep, then homing …")
+        self.run_task("Refinement", self.controller.run_refinement, sweep, params)
 
     def make_results_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
         summary = QHBoxLayout()
         self.speed_label = QLabel("— m/s")
-        self.pressure_label = QLabel("— Pa")
-        self.temp_label = QLabel("— °C")
-        for title, label in [("Air velocity", self.speed_label), ("Pressure", self.pressure_label),
-                             ("Temperature", self.temp_label)]:
+        self.voltage_label = QLabel("— V")
+        for title, label in [("Air velocity", self.speed_label), ("Raw sensor voltage", self.voltage_label)]:
             box = QGroupBox(title)
             inner = QVBoxLayout(box)
             label.setStyleSheet("font-size: 21pt; color: #5eead4; font-weight: 700;")
@@ -318,10 +466,44 @@ class MainWindow(QMainWindow):
         self.plot.setLabel("left", "Velocity", units="m/s")
         self.plot.setLabel("bottom", "Measurement index")
         self.line = self.plot.plot([], [], pen=pg.mkPen("#2dd4bf", width=2), symbol="o", symbolSize=4)
+        self.plot.setMinimumHeight(220)
         layout.addWidget(self.plot, 1)
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["Time (UTC)", "X (mm)", "Z (mm)", "Speed (m/s)", "Pressure (Pa)", "Temperature (°C)"])
+        self.voltage_plot = pg.PlotWidget(background="#0f172a")
+        self.voltage_plot.showGrid(x=True, y=True, alpha=0.18)
+        self.voltage_plot.setLabel("left", "Sensor voltage", units="V")
+        self.voltage_plot.setLabel("bottom", "Measurement index")
+        self.voltage_line = self.voltage_plot.plot([], [], pen=pg.mkPen("#fbbf24", width=2), symbol="o", symbolSize=4)
+        self.voltage_plot.setMinimumHeight(220)
+        layout.addWidget(self.voltage_plot, 1)
+        self.map_plot = MapPlot((Z_MAX - Z_MIN) / (X_MAX - X_MIN), background="#0f172a")
+        self.map_plot.showGrid(x=True, y=True, alpha=0.18)
+        self.map_plot.setLabel("left", "Z", units="mm")
+        self.map_plot.setLabel("bottom", "X", units="mm")
+        self.map_plot.setTitle("Probe map: home (0, 0) at the origin")
+        self.map_plot.setAspectLocked(True)
+        self.map_plot.setMaximumWidth(800)
+        # fixed view: exactly the machine travel plus a small margin so edge markers are not cut off
+        pad_x, pad_z = 0.02 * (X_MAX - X_MIN), 0.02 * (Z_MAX - Z_MIN)
+        self.map_plot.setXRange(X_MIN - pad_x, X_MAX + pad_x, padding=0)
+        self.map_plot.setYRange(Z_MIN - pad_z, Z_MAX + pad_z, padding=0)
+        self.map_plot.setMouseEnabled(x=False, y=False)
+        self.map_plot.hideButtons()
+        self.map_plot.setMinimumHeight(300)
+        self.map_path_line = pg.PlotDataItem([], [], pen=pg.mkPen("#2dd4bf", width=2))
+        self.map_scatter = pg.ScatterPlotItem()
+        self.map_ring = pg.ScatterPlotItem()
+        for item in (self.map_path_line, self.map_scatter, self.map_ring):
+            self.map_plot.addItem(item)
+        map_row = QHBoxLayout()          # centred, not stretched over the full width
+        map_row.addStretch(1)
+        map_row.addWidget(self.map_plot, 3)
+        map_row.addStretch(1)
+        layout.addLayout(map_row)
+        self.update_map_preview()
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Time (UTC)", "X (mm)", "Z (mm)", "Speed (m/s)", "Voltage (V)"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.setMinimumHeight(200)
         layout.addWidget(self.table, 1)
         log_box = QGroupBox("Event log")
         inner = QVBoxLayout(log_box)
@@ -330,7 +512,12 @@ class MainWindow(QMainWindow):
         self.logbox.setMaximumHeight(120)
         inner.addWidget(self.logbox)
         layout.addWidget(log_box)
-        return page
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        return scroll
 
     def change_mode(self):
         if not hasattr(self, "motion_port"):
@@ -372,7 +559,7 @@ class MainWindow(QMainWindow):
     def run_task(self, name, operation, *args):
         if self.busy:
             return
-        if name in ("Home", "Move", "Scan") and not self.is_armed():
+        if name in ("Home", "Move", "Scan", "Refinement") and not self.is_armed():
             return
         self.controller.prepare_operation()
         self.busy = True
@@ -395,6 +582,7 @@ class MainWindow(QMainWindow):
 
     def update_sweep_summary(self):
         """One line that shows what the scan will do while the settings are closed."""
+        self.update_map_preview()
         self.sweep_summary.setText(
             f"{self.nx.value()} × {self.nz.value()} = {self.nx.value() * self.nz.value()} points · "
             f"X {self.x_start.value():.1f}–{self.x_end.value():.1f} mm · "
@@ -421,6 +609,8 @@ class MainWindow(QMainWindow):
         if not self.is_armed():
             return
         self.baseline_progress.setValue(0)
+        self.times.clear(); self.velocities.clear(); self.voltage_times.clear(); self.voltages.clear()   # fresh live plots
+        self.draw_live()
         self.run_task("Baseline", self.controller.run_baseline, self.baseline_s.value())
 
     def cancel_baseline(self):
@@ -434,6 +624,7 @@ class MainWindow(QMainWindow):
         self.homed = False
         self.current_x.setText("— mm")
         self.current_z.setText("— mm")
+        self.set_map_probe(None, None)
         self.update_controls()
         self.log("Software HOLD requested. Verify machine state; use physical stop for emergencies.")
 
@@ -457,6 +648,7 @@ class MainWindow(QMainWindow):
         self.move_btn.setEnabled(available and self.homed and self.motion_enabled)
         self.scan_btn.setEnabled(available and self.homed and self.motion_enabled)
         self.baseline_btn.setEnabled(available and self.homed and self.sensor_active)
+        self.refine_btn.setEnabled(available and self.sensor_active and self.motion_enabled and not dry)
         self.baseline_s.setEnabled(not self.busy)
         self.baseline_cancel_btn.setEnabled(self.busy and self.activity.text().startswith("Baseline"))
         self.measure_btn.setEnabled(available and self.sensor_active)
@@ -482,11 +674,16 @@ class MainWindow(QMainWindow):
                 self.current_x.setText("— mm")
                 self.current_z.setText("— mm")
                 self.speed_label.setText("— m/s")
-                self.pressure_label.setText("— Pa")
-                self.temp_label.setText("— °C")
+                self.voltage_label.setText("— V")
                 self.measurements = 0
+                self.refine_sweep_path = None
+                self.update_sweep_source()
                 self.times.clear(); self.velocities.clear()
                 self.line.setData([], [])
+                self.voltage_times.clear(); self.voltages.clear()
+                self.voltage_line.setData([], [])
+                self.set_map_probe(None, None)
+                self.update_map_preview()
                 self.table.setRowCount(0)
                 self.output.setText("Movement-only: no sensor data or CSV will be created." if not self.sensor_active else f"{self.source} data saved under measurements/{self.source.lower()}/.")
                 self.status.setText("● CONNECTED / " + data["mode"] + " / " + self.source + (" / MOTION LOCKED" if not self.motion_enabled else ""))
@@ -503,11 +700,17 @@ class MainWindow(QMainWindow):
                 self.sensor_active = False
                 self.motion_enabled = False
                 self.arm.setChecked(False)
+                self.set_map_probe(None, None)
                 self.status.setText("● DISCONNECTED")
                 self.status.setStyleSheet("color: #f59e0b; font-weight: 700;")
             elif kind == "position":
                 self.current_x.setText(f"{data.x_mm:.2f} mm")
                 self.current_z.setText(f"{data.z_mm:.2f} mm")
+                self.set_map_probe(data.x_mm, data.z_mm)
+            elif kind == "map_plan":
+                self.map_plan(data)
+            elif kind == "map_visit":
+                self.map_visit(data)
             elif kind == "activity":
                 self.activity.setText(str(data))
                 if data == "Ready":
@@ -515,6 +718,8 @@ class MainWindow(QMainWindow):
             elif kind == "scan_progress":
                 self.progress.setMaximum(data["total"])
                 self.progress.setValue(data["done"])
+            elif kind == "baseline_reading":
+                self.record_live(data["speed_ms"], data["voltage_v"])
             elif kind == "baseline_progress":
                 self.baseline_progress.setMaximum(max(1, int(data["duration"] * 10)))
                 self.baseline_progress.setValue(int(data["elapsed"] * 10))
@@ -532,9 +737,37 @@ class MainWindow(QMainWindow):
                     "This baseline stays valid for the whole coarse sweep; repeat it if the tunnel speed changes.")
                 self.update_sampling_note()
                 self.log("Baseline complete: " + data["path"])
+            elif kind == "link_diagnostic":
+                self.log("LINK: " + data["text"])
             elif kind == "node_failed":
                 self.log(f"Node ({data['i']}, {data['j']}) skipped: sensor timeout (flagged SENSOR_FAILED).")
+            elif kind == "refinement_started":
+                self.log(f"Refinement: {data['flagged']} flagged cell(s) + {data['spot']} spot check(s) of {data['cells']} cells, "
+                         f"seed {data['seed']}.")
+                for w in data["warnings"]:
+                    self.log("WARNING: " + w)
+            elif kind == "refinement_progress":
+                self.refine_progress.setMaximum(max(1, data["total"]))
+                self.refine_progress.setValue(data["done"])
+                self.refine_status.setText(f"{data['stage'].capitalize()}: {data['done']} / {data['total']}")
+            elif kind == "refinement_finished":
+                s = data["summary"]
+                text = (f"{'Finished' if data['completed'] else 'STOPPED'}: {data['n_new_nodes']} new nodes. "
+                        f"{s['n_refined']} cell(s) refined, {s['n_spot_misses']} spot-check miss(es) of {s['n_spot_checks']} "
+                        f"(allowed {s['n_miss_max']}).")
+                if s["grid_too_coarse"]:
+                    text += " WARNING: the coarse grid is too coarse for this flow."
+                if s["blocked_by_d_min"]:
+                    text += f" {len(s['blocked_by_d_min'])} cell(s) not refined (below d_min)."
+                if data["failed"]:
+                    text += f" {len(data['failed'])} node(s) failed (SENSOR_FAILED): " + ", ".join(
+                        f"({f['i']:g}, {f['j']:g})" for f in data["failed"]) + "."
+                text += f"\nAll data (coarse + refinement): {data['combined_path']}"
+                self.refine_status.setText(text)
+                self.output.setText(f"Refinement files saved next to the sweep; report: {data['report_path']}")
+                self.log("Refinement " + ("complete: " if data["completed"] else "stopped: ") + data["combined_path"])
             elif kind == "scan_finished":
+                self.update_sweep_source()
                 skipped = f" ({data['failed']} skipped, SENSOR_FAILED)" if data.get("failed") else ""
                 self.output.setText(f"Saved {data['count']} points{skipped} to {data['path']}")
                 self.log("Scan complete: " + data["path"])
@@ -549,6 +782,7 @@ class MainWindow(QMainWindow):
                     self.homed = False
                     self.current_x.setText("— mm")
                     self.current_z.setText("— mm")
+                    self.set_map_probe(None, None)
             elif kind == "error":
                 self.log("ERROR: " + str(data))
                 self.activity.setText("ERROR — " + str(data))
@@ -559,17 +793,100 @@ class MainWindow(QMainWindow):
                 if not self.homed:
                     self.current_x.setText("— mm")
                     self.current_z.setText("— mm")
+                    self.set_map_probe(None, None)
                 self.update_controls()
             self.update_controls()
+        if self.live_dirty:
+            self.draw_live()
+
+    # ---------------------------------------------------------------- probe map (Live results)
+
+    MAP_SYMBOL = {"coarse": "o", "context": "o", "centre": "d", "midpoint": "s"}
+
+    def update_map_preview(self):
+        """Before a run: show the grid defined in the advanced coarse sweep settings."""
+        if self.busy or not hasattr(self, "map_scatter"):
+            return
+        nx, nz = self.nx.value(), self.nz.value()
+        if nx < 2 or nz < 2:
+            return
+        plan = ScanPlan(self.x_start.value(), self.x_end.value(), self.z_start.value(), self.z_end.value(), nx, nz)
+        self.map_points, self.map_path = {}, []
+        self.add_map_points("coarse", [(p.x_mm, p.z_mm) for p in plan.points()])
+        self.map_ring.setData([], [])
+        self.draw_map()
+
+    def add_map_points(self, stage, points):
+        for x, z in points:
+            key = (round(x, 3), round(z, 3))
+            if key not in self.map_points:
+                self.map_points[key] = {"x": x, "z": z, "stage": stage, "state": "planned"}
+
+    def draw_map(self):
+        spots = []
+        for point in self.map_points.values():
+            stage, state = point["stage"], point["state"]
+            if stage == "context":      # coarse nodes measured earlier: small, dim, not part of this run
+                spots.append({"pos": (point["x"], point["z"]), "symbol": "o", "size": 7,
+                              "pen": pg.mkPen("#475569"), "brush": pg.mkBrush("#475569")})
+            elif state == "failed":
+                spots.append({"pos": (point["x"], point["z"]), "symbol": "x", "size": 15,
+                              "pen": pg.mkPen("#ef4444", width=3), "brush": pg.mkBrush("#ef4444")})
+            elif state == "ok":
+                spots.append({"pos": (point["x"], point["z"]), "symbol": self.MAP_SYMBOL[stage], "size": 11,
+                              "pen": pg.mkPen("#2dd4bf", width=1.5), "brush": pg.mkBrush("#2dd4bf")})
+            else:
+                spots.append({"pos": (point["x"], point["z"]), "symbol": self.MAP_SYMBOL[stage], "size": 11,
+                              "pen": pg.mkPen("#94a3b8", width=1.5), "brush": pg.mkBrush(0, 0, 0, 0)})
+        self.map_scatter.setData(spots)
+        self.map_path_line.setData([p[0] for p in self.map_path], [p[1] for p in self.map_path])
+
+    def map_plan(self, data):
+        if data["reset"]:
+            self.map_points, self.map_path = {}, []
+        self.add_map_points(data["stage"], data["points"])
+        self.draw_map()
+
+    def map_visit(self, data):
+        key = (round(data["x"], 3), round(data["z"], 3))
+        point = self.map_points.get(key)
+        if point is None:
+            self.add_map_points("coarse", [(data["x"], data["z"])])
+            point = self.map_points[key]
+        point["state"] = "ok" if data["ok"] else "failed"
+        self.map_path.append((data["x"], data["z"]))
+        self.draw_map()
+
+    def set_map_probe(self, x_mm, z_mm):
+        """Bigger ring at the probe's current position (None hides it: position unknown)."""
+        if x_mm is None:
+            self.map_ring.setData([], [])
+        else:
+            self.map_ring.setData([{"pos": (x_mm, z_mm), "symbol": "o", "size": 22,
+                                    "pen": pg.mkPen("#f8fafc", width=2.5), "brush": pg.mkBrush(0, 0, 0, 0)}])
+
+    def record_live(self, speed_ms, voltage):
+        """Latest values in the boxes and one more point in both plots (redrawn on the next timer tick)."""
+        self.measurements += 1
+        self.speed_label.setText(f"{speed_ms:.2f} m/s")
+        self.voltage_label.setText("— V" if voltage is None else f"{voltage:.4f} V")
+        self.times.append(self.measurements)
+        self.velocities.append(speed_ms)
+        if voltage is not None:
+            self.voltage_times.append(self.measurements)
+            self.voltages.append(voltage)
+        del self.times[:-LIVE_PLOT_POINTS], self.velocities[:-LIVE_PLOT_POINTS]
+        del self.voltage_times[:-LIVE_PLOT_POINTS], self.voltages[:-LIVE_PLOT_POINTS]
+        self.live_dirty = True
+
+    def draw_live(self):
+        self.line.setData(self.times, self.velocities)
+        self.voltage_line.setData(self.voltage_times, self.voltages)
+        self.live_dirty = False
 
     def record_measurement(self, reading, position):
-        self.measurements += 1
-        self.speed_label.setText(f"{reading.speed_ms:.2f} m/s")
-        self.pressure_label.setText("— Pa" if reading.pressure_pa is None else f"{reading.pressure_pa:.1f} Pa")
-        self.temp_label.setText("— °C" if reading.temperature_c is None else f"{reading.temperature_c:.1f} °C")
-        self.times.append(self.measurements)
-        self.velocities.append(reading.speed_ms)
-        self.line.setData(self.times[-250:], self.velocities[-250:])
+        voltage = getattr(reading, "voltage_v", None)
+        self.record_live(reading.speed_ms, voltage)
         n = self.table.rowCount()
         self.table.insertRow(n)
         timestamp = reading.timestamp[11:19]
@@ -577,8 +894,7 @@ class MainWindow(QMainWindow):
                "—" if position is None else f"{position.x_mm:.1f}",
                "—" if position is None else f"{position.z_mm:.1f}",
                f"{reading.speed_ms:.2f}",
-               "—" if reading.pressure_pa is None else f"{reading.pressure_pa:.1f}",
-               "—" if reading.temperature_c is None else f"{reading.temperature_c:.1f}"]
+               "—" if voltage is None else f"{voltage:.4f}"]
         for col, value in enumerate(row):
             self.table.setItem(n, col, QTableWidgetItem(value))
         self.table.scrollToBottom()

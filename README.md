@@ -44,7 +44,7 @@ The GUI sends `!` to stop, and sends `~` at 250 ms intervals while waiting for H
 
 ## Sensor testing / real sensor implementation
 
-- Simulation: synthetic spatial velocity and pressure, independent of hardware.
+- Simulation: synthetic spatial velocity, independent of hardware.
 - Custom ESP32 movement only: no sensor requests or scan CSVs.
 - Custom ESP32 + sensors: one ESP32 handles motion and MEASURE over the same port. `MODE` handshake labels DEMO or REAL. Demo zeros are segregated in `measurements/demo/`; real data would go to `measurements/real/` with an explicit `source` CSV field.
 - With `DEMO_SENSOR_MODE=false`, GPIO34 is read once per MEASURE (16 ADC conversions averaged) and multiplied by the measured 3:1 divider ratio. **The ESP32 sends this raw sensor voltage U in volts; it does not convert to m/s.** The PC converts it with the supplied FS7 calibration (U0=1.5964 V, k=0.657, n=0.5165; `measurement_settings.py` and `backend/measurement/fs7.py`) and clamps speed to zero at or below U0. The raw voltage is saved in every CSV (`voltage_v`, last column). Pressure and temperature remain NA. Firmware and PC must both be V3: an old V2 firmware (which sent m/s) is refused at connect. Verify the ADC voltage and calibrated range; no physical validation was performed.

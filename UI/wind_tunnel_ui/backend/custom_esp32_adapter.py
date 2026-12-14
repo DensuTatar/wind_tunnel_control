@@ -1,5 +1,6 @@
 """One serial transport for both motion and sensors; no FluidNC dependency."""
 import math
+import re
 import threading
 import time
 from .contracts import MachineStatus, Measurement, Position, SensorTimeout
@@ -21,6 +22,9 @@ class CustomESP32:
         self._transaction = threading.Lock()
         self._buffer = bytearray()
         self._broken = False
+        self._last_ok = None          # time of the last good reply, for the link diagnosis
+        self._resync_lines = []       # lines seen between a timeout and the answer to the resync PING
+        self._resync_s = None         # how long the resync PING took to be answered (None: never)
 
     def connect(self):
         if self.factory is None:
@@ -70,8 +74,10 @@ class CustomESP32:
         with self._transaction:
             if self._broken:
                 raise RuntimeError('Serial session uncertain; disconnect and reconnect before retrying')
-            deadline = time.monotonic() + timeout
+            started = time.monotonic()
+            deadline = started + timeout
             next_heartbeat = 0.0
+            junk, received = [], 0       # unexpected lines and number of bytes that arrived while waiting
             try:
                 self._send((command+'\n').encode('ascii'), cancelled)
                 while time.monotonic() < deadline:
@@ -83,6 +89,7 @@ class CustomESP32:
                     chunk = self.ser.readline()
                     if not chunk:
                         continue
+                    received += len(chunk)
                     self._buffer.extend(chunk)
                     if len(self._buffer)>4096:
                         raise IOError('Serial response too long')
@@ -92,23 +99,33 @@ class CustomESP32:
                         if fields[0] == 'ERR':
                             raise FirmwareError(','.join(fields[1:]))
                         if fields[:2] == ['OK',expected]:
+                            self._last_ok = time.monotonic()
                             return fields[2:]
                         if fields[0] == 'READY' and moving:
                             raise IOError('ESP32 reset during motion')
                         # Ignore boot chatter; never treat stale/unmatched OK as success.
                         if fields[0] == 'OK':
                             raise IOError('Unexpected serial response: '+','.join(fields))
+                        junk.append(raw.decode('ascii','replace').strip())
                 raise TimeoutError('No '+expected+' response; reconnect and re-home')
             except FirmwareError:
                 if moving:
                     self.homed=False; self.position=None
                 raise
-            except TimeoutError:
+            except TimeoutError as timed_out:
                 # soft (read-only, machine standing still): resync the link and keep the session and homing.
-                if soft and self._resync():
-                    raise SensorTimeout('No '+expected+' reply; link resynchronised')
+                partial = bytes(self._buffer)
+                resynced = soft and self._resync()
+                if soft:
+                    summary, detail = self._diagnose(expected, started, time.monotonic()-started, received, junk, partial, resynced)
+                if resynced:
+                    error = SensorTimeout('No '+expected+' reply; link resynchronised ('+summary+')')
+                    error.detail = detail
+                    raise error from None
                 self._broken=True
                 self.feed_hold()
+                if soft:
+                    raise TimeoutError(str(timed_out)+' ('+summary+')') from None
                 raise
             except Exception:
                 self._broken=True
@@ -121,11 +138,13 @@ class CustomESP32:
         The firmware answers in order, so anything that arrives before the PING answer is a late
         reply to an earlier command and is discarded. Returns False if the link does not answer.
         """
+        self._resync_lines, self._resync_s = [], None
         try:
             self.ser.reset_input_buffer()
             self._buffer.clear()
             self._send(b'PING\n')
-            deadline = time.monotonic() + timeout
+            started = time.monotonic()
+            deadline = started + timeout
             while time.monotonic() < deadline:
                 chunk = self.ser.readline()
                 if not chunk:
@@ -133,14 +152,57 @@ class CustomESP32:
                 self._buffer.extend(chunk)
                 while b'\n' in self._buffer:
                     raw, _, tail = self._buffer.partition(b'\n'); self._buffer = bytearray(tail)
-                    if raw.decode('ascii', 'replace').strip().split(',')[:2] == ['OK', 'PONG']:
+                    text = raw.decode('ascii', 'replace').strip()
+                    if text.split(',')[:2] == ['OK', 'PONG']:
                         self._buffer.clear()
+                        self._resync_s = time.monotonic() - started
                         return True
+                    self._resync_lines.append(text)
                 if len(self._buffer) > 4096:
                     self._buffer.clear()
         except Exception:
             return False
         return False
+
+    BOOT_MARKERS = ('READY', 'rst:', 'ets ', 'boot:', 'configsip', 'load:', 'entry 0x')
+
+    def _diagnose(self, expected, started, waited_s, received, junk, partial, resynced):
+        """What did the link show while the reply was missing? Returns (short summary, detail line).
+
+        nothing received   -> no byte at all: USB/serial stall or the ESP32 did not answer
+        late reply         -> the reply arrived after the time limit (delay, not loss)
+        corrupted data     -> bytes arrived but not a valid reply (cable, interference)
+        ESP32 reset        -> boot message seen: the ESP32 restarted (brownout or watchdog) and is no longer homed
+        PING unanswered    -> the link is dead (ESP32 hung, cable unplugged)"""
+        seen = list(junk) + list(self._resync_lines)
+        if partial:
+            seen.append(partial.decode('ascii', 'replace').strip())
+        seen = [line for line in seen if line]
+        boot = [line for line in seen if line.startswith(self.BOOT_MARKERS) or 'rst:' in line]
+        late = [line for line in self._resync_lines if line.startswith('OK,' + expected)]
+        since = None if self._last_ok is None else started - self._last_ok
+        facts = [f'waited {waited_s:.2f} s', f'{received} byte(s) received']
+        if since is not None:
+            facts.append(f'last good reply {since:.2f} s before the command')
+        if self._resync_s is not None:
+            facts.append(f'PING answered after {self._resync_s * 1000:.0f} ms')
+        if seen:
+            facts.append('data seen: ' + ' | '.join(repr(line[:60]) for line in seen[:5]))
+        if boot:
+            reason = re.search(r'rst:0x[0-9a-fA-F]+ \(([A-Z_0-9]+)\)', ' '.join(boot))
+            if reason:
+                facts.append('reset reason ' + reason.group(1))
+            self.homed = False; self.position = None
+            summary, cause = 'ESP32 reset', 'the ESP32 restarted (supply dip or watchdog); it is no longer homed, re-home before moving'
+        elif not resynced:
+            summary, cause = 'PING also unanswered', 'the link does not answer at all (ESP32 hung, cable or USB problem)'
+        elif late:
+            summary, cause = 'late reply', 'the reply arrived after the time limit: a delay in the ESP32 or USB, not a lost reply'
+        elif received == 0 and not seen:
+            summary, cause = 'nothing received', 'no byte came back, yet PING works: the command or reply was lost, or USB stalled'
+        else:
+            summary, cause = 'corrupted data', 'bytes arrived but not a valid reply: cable or interference'
+        return summary, f'{cause}; ' + ', '.join(facts)
 
     def _position(self, fields):
         if len(fields)!=3:

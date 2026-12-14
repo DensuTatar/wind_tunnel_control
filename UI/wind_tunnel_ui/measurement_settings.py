@@ -17,3 +17,12 @@ SENSOR_REPLY_TIMEOUT_S = 0.5   # a MEASURE reply normally takes ~10 ms; later th
 FS7_U0_V = 1.5964       # zero-flow output voltage [V]
 FS7_K = 0.657
 FS7_N = 0.5165
+
+# Refinement round 1 defaults (all adjustable in the "Advanced refinement settings" dropdown).
+# N readings per point, settle time and feed are NOT set here: refinement always reuses the values of the coarse sweep.
+REFINE_K = 2.0               # significance factor k of the corner and centre tests
+REFINE_DU_TOL_MS = 0.3       # corner test: smallest velocity difference between two corners that matters [m/s]
+REFINE_DU_INT_MS = 0.3       # centre test: allowed interpolation error at the cell centre [m/s]
+SPOT_CHECK_FRACTION = 0.03   # share of the unflagged cells whose centre is checked anyway (at least one cell)
+N_MISS_MAX = 1               # more failed spot checks than this = the coarse grid is too coarse for this flow
+D_MIN_MM = 6.0               # a cell is not refined if its halved width or height would be below this (sensor housing is 6 mm)

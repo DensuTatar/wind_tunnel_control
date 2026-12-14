@@ -14,7 +14,7 @@ class FakeSerial:
     def __init__(self, mode='DEMO', enabled=True):
         self.mode=mode; self.enabled=enabled; self.pos=None; self.writes=[]
         self.rx=queue.Queue(); self.closed=False; self.defer=False
-        self.drop_measure_at=set(); self.measure_n=0; self.late=None; self.no_ping=False
+        self.drop_measure_at=set(); self.lose_at=set(); self.garble_at=set(); self.boot_at=set(); self.measure_n=0; self.late=None; self.no_ping=False
         self.voltage='0'; self.pong='WINDTUNNEL_CUSTOM_V3'   # MEASURE answers the sensor voltage in V, like the firmware
     def reset_input_buffer(self): pass
     def write(self,data):
@@ -36,6 +36,15 @@ class FakeSerial:
             if self.defer: return len(data)
             _,x,z,f=cmd.split(','); self.pos=(float(x),float(z)); r=f'OK,MOVE,{x},{z},HOMED'
         elif cmd=='POS': r='OK,POS,NA,NA,UNHOMED' if self.pos is None else f'OK,POS,{self.pos[0]},{self.pos[1]},HOMED'
+        elif cmd=='MEASURE' and self.measure_n+1 in self.lose_at:
+            self.measure_n+=1; return len(data)                      # reply lost: nothing comes back at all
+        elif cmd=='MEASURE' and self.measure_n+1 in self.garble_at:
+            self.measure_n+=1; self.rx.put(b'0K,MEASURE,1.5,NA,NA\n'); return len(data)      # damaged reply
+        elif cmd=='MEASURE' and self.measure_n+1 in self.boot_at:
+            self.measure_n+=1                                         # the ESP32 restarted: ROM boot text, then READY
+            for line in (b'ets Jun  8 2016 00:22:57\n', b'rst:0xf (BROWNOUT_RST),boot:0x13 (SPI_FAST_FLASH_BOOT)\n', b'READY,WINDTUNNEL_CUSTOM_V3\n'):
+                self.rx.put(line)
+            return len(data)
         elif cmd=='MEASURE' and self.measure_n+1 in self.drop_measure_at:
             self.measure_n+=1; self.late='OK,MEASURE,99,NA,NA'; return len(data)
         elif cmd=='MEASURE':

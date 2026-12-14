@@ -74,3 +74,12 @@ def recommend_sampling(result: BaselineResult, se_target_ms: float = SE_TARGET_M
     n_req = max(1.0, (result.sigma_ms / se_target_ms) ** 2)
     t_avg = max(n_min / result.fs_hz, 2 * result.t_int_s * n_req)
     return SamplingRecommendation(se_target_ms, n_req, t_avg, max(n_min, math.ceil(t_avg * result.fs_hz)))
+
+
+def node_standard_error(n: int, span_s: float, sigma_ms: float, t_int_s: float):
+    """(n_eff, SE) of a node mean from the baseline sigma and T_int.
+
+    n_eff = min(n, max(1, span / (2 T_int))): readings closer together than ~T_int are not independent.
+    SE = sigma / sqrt(n_eff). Used by the coarse sweep and by the refinement, so both report the same SE."""
+    n_eff = min(n, max(1.0, span_s / (2 * t_int_s)))
+    return n_eff, sigma_ms / math.sqrt(n_eff)
