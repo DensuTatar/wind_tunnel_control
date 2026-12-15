@@ -32,6 +32,8 @@ class FakeSerial:
         elif cmd=='HOME':
             if self.defer: return len(data)
             self.pos=(0,0); r='OK,HOME,0,0,HOMED'
+        elif cmd.startswith('RECOVER,'):
+            self.pos=None; r='OK,RECOVER,NA,NA,UNHOMED'
         elif cmd.startswith('MOVE,'):
             if self.defer: return len(data)
             _,x,z,f=cmd.split(','); self.pos=(float(x),float(z)); r=f'OK,MOVE,{x},{z},HOMED'
@@ -68,6 +70,23 @@ class Tests(unittest.TestCase):
         self.assertEqual(sensor.sample().speed_ms,0); self.assertIsNone(sensor.sample().pressure_pa)
         sensor.disconnect(); self.assertFalse(f.closed)
         self.assertEqual(a.get_status().position,Position(20,30))
+    def test_recovery_keeps_reference_unknown(self):
+        a,f=self.adapter(); ev=threading.Event()
+        a.recover('Z', 2, ev)
+        self.assertIn(b'RECOVER,Z,2.0000\n',f.writes)
+        self.assertFalse(a.homed); self.assertIsNone(a.position)
+        self.assertIsNone(a.get_status().position)
+        with self.assertRaises(RuntimeError): a.move_to(Position(1,1),60,ev)
+        with self.assertRaises(ValueError): a.recover('Z',11,ev)
+        a.home(ev)
+        with self.assertRaises(RuntimeError): a.recover('Z',1,ev)
+    def test_recovery_controller(self):
+        c=WindTunnelController(lambda *a:None); c.connect('Simulation')
+        self.addCleanup(c.disconnect)
+        c.recover('Z',2)
+        self.assertFalse(c.homed)
+        with self.assertRaises(RuntimeError): c.move_to(1,1,60)
+        c.home(); self.assertTrue(c.homed)
     def test_locked_firmware(self):
         a,f=self.adapter(FakeSerial(enabled=False))
         with self.assertRaises(RuntimeError): a.home(threading.Event())

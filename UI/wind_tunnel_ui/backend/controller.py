@@ -13,7 +13,7 @@ from .measurement.baseline import analyze_baseline, recommend_sampling, node_sta
 from .measurement import refinement as ref
 from measurement_settings import BASELINE_MIN_INTERVAL_S, SE_TARGET_MS, MAX_READINGS_PER_NODE
 from .custom_esp32_adapter import CustomESP32, SharedSensor
-from machine_settings import MAX_FEED
+from machine_settings import MAX_FEED, RECOVERY_MAX_MM
 from uuid import uuid4
 
 
@@ -111,6 +111,21 @@ class WindTunnelController:
         self._check_cancel()
         self.notify("position", actual)
         self.notify("activity", "Ready")
+
+    def recover(self, axis: str, distance_mm: float):
+        self._require_motion()
+        self._check_cancel()
+        if self.homed:
+            raise RuntimeError('Homing bypass is only for an unhomed machine')
+        if axis not in ('X', 'Z') or not (0.1 <= distance_mm <= RECOVERY_MAX_MM):
+            raise ValueError('Homing bypass axis or distance out of range')
+        self.notify("activity", "Homing bypass movement")
+        try:
+            self.motion.recover(axis, distance_mm, self.cancel)
+            self._check_cancel()
+        finally:
+            self.homed = False
+        self.notify("activity", "Homing bypass complete — home before normal operation")
 
     def read_once(self):
         self._require_motion()

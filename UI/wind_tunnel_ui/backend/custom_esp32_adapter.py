@@ -4,7 +4,7 @@ import re
 import threading
 import time
 from .contracts import MachineStatus, Measurement, Position, SensorTimeout
-from machine_settings import X_MAX, Z_MAX, MAX_FEED
+from machine_settings import X_MAX, Z_MAX, MAX_FEED, RECOVERY_MAX_MM, RECOVERY_FEED
 from measurement_settings import SENSOR_REPLY_TIMEOUT_S
 from .measurement.fs7 import voltage_to_speed
 
@@ -239,6 +239,22 @@ class CustomESP32:
             if p is None or math.hypot(p.x_mm-position.x_mm,p.z_mm-position.z_mm)>0.01:
                 raise RuntimeError('Unexpected reported target position')
             return p
+        except Exception:
+            self.feed_hold(); raise
+
+    def recover(self, axis, distance_mm, cancelled):
+        if not self.motion_enabled:
+            raise RuntimeError('Motion locked in config.h')
+        if self.homed:
+            raise RuntimeError('Homing bypass is only for an unhomed machine')
+        if axis not in ('X', 'Z') or not (0.1 <= distance_mm <= RECOVERY_MAX_MM):
+            raise ValueError('Homing bypass axis or distance out of range')
+        self.homed=False; self.position=None
+        try:
+            timeout=max(10, distance_mm*60/RECOVERY_FEED*2+10)
+            fields=self._ask(f'RECOVER,{axis},{distance_mm:.4f}', 'RECOVER', timeout,cancelled,True)
+            if fields != ['NA','NA','UNHOMED']:
+                raise RuntimeError('Unexpected homing bypass response')
         except Exception:
             self.feed_hold(); raise
 

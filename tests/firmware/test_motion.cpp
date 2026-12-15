@@ -49,8 +49,12 @@ void reset(float x,float z){
 int main(){
     reset(20,30); CoreXZController c; c.begin();
     assert(!c.moveTo(1,1,60)); assert(pulsesA==0&&pulsesB==0);
-    if(!MOTION_ENABLED){assert(!c.home()); assert(pulsesA==0&&pulsesB==0); std::cout<<"Default motion lock passed\n"; return 0;}
-    assert(c.home()); assert(c.isHomed()); assert(c.getXPositionMM()==0&&c.getZPositionMM()==0);
+    if(!MOTION_ENABLED){assert(!c.recover(false,1)); assert(!c.home()); assert(pulsesA==0&&pulsesB==0); std::cout<<"Default motion lock passed\n"; return 0;}
+    assert(!c.recover(false,11)); assert(!c.recover(false,-1)); assert(pulsesA==0&&pulsesB==0);
+    assert(c.recover(false,2)); assert(!c.isHomed()); assert(std::fabs(pz()-32)<.01);
+    assert(!c.moveTo(1,1,60));
+    assert(c.home()); assert(c.isHomed());
+    assert(!c.recover(false,1)); assert(c.isHomed()); assert(c.getXPositionMM()==0&&c.getZPositionMM()==0);
     assert(std::fabs(px()-HOME_PULLOFF_MM)<.01&&std::fabs(pz()-HOME_PULLOFF_MM)<.01);
     long a=pulsesA,b=pulsesB; assert(c.moveTo(10,0,600)); assert(pulsesA-a==1600&&pulsesB-b==1600);
     a=pulsesA;b=pulsesB; assert(c.moveTo(20,10,600)); assert(pulsesA-a==3200&&pulsesB-b==0);
@@ -59,6 +63,11 @@ int main(){
     assert(c.home()); stopAt=clockUs+100000; assert(!c.moveTo(100,50,600)); assert(!c.isHomed()); assert(!strcmp(c.error(),"STOPPED"));
     if(HEARTBEAT_ENABLED){ assert(c.home()); keepalive=false; assert(!c.moveTo(100,50,600)); assert(!strcmp(c.error(),"HOST_TIMEOUT")); keepalive=true; }
     else std::cout<<"Heartbeat watchdog disabled in config.h: watchdog test skipped\n";
+    reset(10,0); CoreXZController recovery; recovery.begin();
+    assert(recovery.recover(false,3)); assert(!recovery.isHomed()); assert(std::fabs(pz()-3)<.01);
+    stopAt=clockUs+100000; assert(!recovery.recover(false,5)); assert(!recovery.isHomed()); assert(!strcmp(recovery.error(),"STOPPED"));
+    reset(10,10); forceX=true; CoreXZController jammed; jammed.begin();
+    assert(!jammed.recover(true,1)); assert(!strcmp(jammed.error(),"SWITCH_DID_NOT_RELEASE"));
     reset(0,0); CoreXZController pressed; pressed.begin(); assert(pressed.home()); assert(std::fabs(px()-HOME_PULLOFF_MM)<.01&&std::fabs(pz()-HOME_PULLOFF_MM)<.01);
     forceX=true; assert(!pressed.moveTo(10,0,60)); assert(!strcmp(pressed.error(),"MIN_LIMIT"));
     reset(10,10); forceX=true; CoreXZController stuck; stuck.begin(); assert(!stuck.home()); assert(!strcmp(stuck.error(),"SWITCH_DID_NOT_RELEASE"));

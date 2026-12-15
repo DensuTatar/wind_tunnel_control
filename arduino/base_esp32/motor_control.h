@@ -8,6 +8,7 @@ class CoreXZController {
 public:
     void begin();
     bool home();
+    bool recover(bool xAxis, float distanceMM);
     bool moveTo(float x, float z, float feedMMMin);
     bool isHomed() const { return homed; }
     float getXPositionMM() const;
@@ -30,7 +31,7 @@ private:
     bool service();
     bool waitUs(unsigned long us);
     bool check(Phase phase, bool otherInitiallyPressed, bool& hit);
-    bool segment(long da, long db, float feed, Phase phase, bool& hit);
-    bool axisSegment(bool xAxis, float distance, float feed, Phase phase, bool& hit);
+    bool segment(long da, long db, float feed, Phase phase, bool& hit, bool recovery=false);
+    bool axisSegment(bool xAxis, float distance, float feed, Phase phase, bool& hit, bool recovery=false);
     bool homeAxis(bool xAxis);
 };

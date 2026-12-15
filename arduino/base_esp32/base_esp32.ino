@@ -39,6 +39,16 @@ void command(char* cmd) {
     } else if (!strcmp(cmd,"POS")) position("POS");
     else if (!strcmp(cmd,"HOME")) {
         if (motion.home()) position("HOME"); else error(motion.error());
+    } else if (!strncmp(cmd,"RECOVER,",8)) {
+        char* axis=cmd+8; char* d=strchr(axis,',');
+        if (!d) { error("RECOVERY_FORMAT"); return; } *d++='\0';
+        float distance;
+        if ((strcmp(axis,"X") && strcmp(axis,"Z")) || !number(d,distance)) {
+            error("RECOVERY_FORMAT"); return;
+        }
+        if (motion.recover(!strcmp(axis,"X"),distance))
+            Serial.println("OK,RECOVER,NA,NA,UNHOMED");
+        else error(motion.error());
     } else if (!strncmp(cmd,"MOVE,",5)) {
         char* x=cmd+5; char* z=strchr(x,',');
         if (!z) { error("MOVE_FORMAT"); return; } *z++='\0';

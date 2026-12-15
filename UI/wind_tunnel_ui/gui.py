@@ -1,21 +1,23 @@
 """PySide6 desktop GUI. No hardware commands or sensor packet formats here."""
 import queue
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
-from machine_settings import X_MIN, X_MAX, Z_MIN, Z_MAX, INITIAL_FEED, MAX_FEED
+from machine_settings import X_MIN, X_MAX, Z_MIN, Z_MAX, INITIAL_FEED, MAX_FEED, RECOVERY_MAX_MM, RECOVERY_FEED
 
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QGroupBox, QLabel, QPushButton, QComboBox, QLineEdit, QDoubleSpinBox,
     QSpinBox, QTabWidget, QCheckBox, QPlainTextEdit, QProgressBar, QTableWidget,
-    QTableWidgetItem, QHeaderView, QFormLayout, QMessageBox, QToolButton, QSizePolicy, QFileDialog, QScrollArea,
+    QTableWidgetItem, QHeaderView, QFormLayout, QMessageBox, QToolButton, QSizePolicy, QFileDialog, QScrollArea, QInputDialog,
 )
 import pyqtgraph as pg
 
 from measurement_settings import (BASELINE_DEFAULT_S, SE_TARGET_MS, READINGS_PER_NODE, MAX_READINGS_PER_NODE,
                                   REFINE_K, REFINE_DU_TOL_MS, REFINE_DU_INT_MS, SPOT_CHECK_FRACTION, N_MISS_MAX, D_MIN_MM)
 from backend import WindTunnelController, ScanPlan, MachineLimits, GridSpec, RefinementParams, load_sweep
+from backend.measurement.scan_timing import estimate_scan, format_duration
 
 
 STYLE = """
@@ -24,6 +26,11 @@ QMainWindow { background: #0b1220; }
 QGroupBox { border: 1px solid #374151; border-radius: 11px; margin-top: 12px;
             padding: 12px 10px 10px; font-weight: 600; background: #1f2937; }
 QGroupBox::title { subcontrol-origin: margin; left: 13px; padding: 0 6px; }
+QGroupBox#scanCard { margin-top: 23px; padding: 17px 12px 12px; border: 1px solid #475569;
+                     font-size: 15pt; font-weight: 700; }
+QGroupBox#scanCard::title { font-size: 15pt; font-weight: 700; color: #e2e8f0; }
+QLabel#scanHint { color: #aab9cd; background: transparent; }
+QLabel#scanTime { color: #93c5fd; font-size: 11pt; font-weight: 600; background: transparent; }
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
     background: #0f172a; border: 1px solid #475569; border-radius: 6px; padding: 6px;
     selection-background-color: #2563eb; min-height: 22px;
@@ -139,6 +146,10 @@ class MainWindow(QMainWindow):
         self.controller = WindTunnelController(self.enqueue, limits=MachineLimits(X_MIN, X_MAX, Z_MIN, Z_MAX))
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.busy = False
+        self.scan_position = None
+        self.baseline_hz = None
+        self.active_scan_timing = None
+        self.scan_started_at = None
         self.connected = False
         self.homed = False
         self.sensor_active = False
@@ -243,8 +254,7 @@ class MainWindow(QMainWindow):
 
         actions = QHBoxLayout()
         self.home_btn = button("HOME / reference", lambda: self.run_task("Home", self.controller.home))
-        self.move_btn = button("Move to target", lambda: self.run_task("Move", self.controller.move_to,
-                                                 self.target_x.value(), self.target_z.value(), self.feed.value()))
+        self.move_btn = button("Move to target", self.move_or_recover)
         self.measure_btn = button("Read sensor", lambda: self.run_task("Read", self.controller.read_once))
         self.status_btn = button("Refresh status", lambda: self.run_task("Status", self.controller.refresh_status), "soft")
         self.hold_btn = button("SOFTWARE HOLD / STOP SCAN", self.hold, "danger")
@@ -252,18 +262,50 @@ class MainWindow(QMainWindow):
             actions.addWidget(widget)
         layout.addLayout(actions)
         note = QLabel("Custom ESP32 firmware uses physical X/Z coordinates and config.h for CoreXZ coupling.\n"
-                      "Real movement remains locked until you connect, arm, and home. Software hold is NOT an emergency stop.")
+                      "Absolute moves require homing. Manual homing bypass is limited and requires confirmation. Software hold is NOT an emergency stop.")
         note.setWordWrap(True)
         note.setStyleSheet("color: #fbbf24;")
         layout.addWidget(note)
         layout.addStretch()
         return page
 
+    @staticmethod
+    def scan_card(title):
+        box = QGroupBox(title)
+        box.setObjectName("scanCard")
+        box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        return box
+
+    @staticmethod
+    def scan_hint(text):
+        label = QLabel(text)
+        label.setObjectName("scanHint")
+        label.setWordWrap(True)
+        return label
+
     def make_scan_tab(self):
+        tab = QWidget()
+        tab_layout = QVBoxLayout(tab)
+        tab_layout.setContentsMargins(10, 8, 10, 8)
+        header = QHBoxLayout()
+        guide = self.scan_hint("Follow steps 1–3 in order; home the machine before scanning.")
+        header.addWidget(guide, 1)
+        header.addWidget(button("SOFTWARE HOLD / STOP", self.hold, "danger"))
+        tab_layout.addLayout(header)
+
         page = QWidget()
         layout = QVBoxLayout(page)
-        base = QGroupBox("Baseline (probe stays at the current position; computes sigma and T_int)")
+        layout.setContentsMargins(2, 0, 5, 6)
+        cards = QGridLayout()
+        cards.setHorizontalSpacing(14)
+        cards.setVerticalSpacing(12)
+        cards.setColumnStretch(0, 1)
+        cards.setColumnStretch(1, 1)
+        layout.addLayout(cards)
+        base = self.scan_card("1. Baseline")
         bl = QGridLayout(base)
+        bl.setColumnStretch(1, 1)
+        bl.addWidget(self.scan_hint("Stationary measurement to determine σ, T_int and recommended sampling."), 0, 0, 1, 2)
         self.baseline_s = spin(10, 600, BASELINE_DEFAULT_S, 0, " s")
         self.baseline_btn = button("START BASELINE", self.start_baseline)
         self.baseline_cancel_btn = button("Cancel baseline", self.cancel_baseline)
@@ -271,15 +313,14 @@ class MainWindow(QMainWindow):
         self.baseline_result = QLabel("No baseline yet. Home first, then start the baseline.")
         self.baseline_result.setWordWrap(True)
         self.recommended_n = None
-        bl.addWidget(QLabel("Duration"), 0, 0); bl.addWidget(self.baseline_s, 0, 1)
-        bl.addWidget(self.baseline_btn, 0, 2); bl.addWidget(self.baseline_cancel_btn, 0, 3)
-        bl.addWidget(self.baseline_progress, 1, 0, 1, 4); bl.addWidget(self.baseline_result, 2, 0, 1, 4)
-        layout.addWidget(base)
-        box = QGroupBox("Coarse sweep (serpentine order; the default settings run a full automatic scan)")
+        bl.addWidget(QLabel("Duration"), 1, 0); bl.addWidget(self.baseline_s, 1, 1)
+        bl.addWidget(self.baseline_btn, 2, 0); bl.addWidget(self.baseline_cancel_btn, 2, 1)
+        bl.addWidget(self.baseline_progress, 3, 0, 1, 2); bl.addWidget(self.baseline_result, 4, 0, 1, 2)
+        bl.setRowStretch(5, 1)
+        cards.addWidget(base, 0, 0)
+        box = self.scan_card("2. Coarse Sweep")
         box_layout = QVBoxLayout(box)
-        self.sweep_summary = QLabel()
-        self.sweep_summary.setWordWrap(True)
-        box_layout.addWidget(self.sweep_summary)
+        box_layout.addWidget(self.scan_hint("Measure the full grid in serpentine order."))
         self.sweep_section = CollapsibleSection("Advanced coarse sweep settings")
         box_layout.addWidget(self.sweep_section)
         grid = QGridLayout()
@@ -310,39 +351,56 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.reset_samples_btn, 4, 2, 1, 2)
         grid.addWidget(self.sampling_note, 5, 0, 1, 4)
         self.samples.valueChanged.connect(self.update_sampling_note)
-        layout.addWidget(box)
+        self.scan_eta = QLabel()
+        self.scan_eta.setObjectName("scanTime")
+        self.scan_eta.setWordWrap(True)
+        box_layout.addWidget(self.scan_eta)
+        self.scan_eta_details = QLabel()
+        self.scan_eta_details.setWordWrap(True)
+        self.scan_eta_details.setObjectName("scanHint")
+        self.sweep_section.body_layout.addWidget(self.scan_eta_details)
+        cards.addWidget(box, 0, 1)
         for ctrl in (self.x_start, self.x_end, self.z_start, self.z_end, self.settle):
-            ctrl.valueChanged.connect(self.update_sweep_summary)
+            ctrl.valueChanged.connect(self.update_scan_settings)
         for ctrl in (self.nx, self.nz, self.samples):
-            ctrl.valueChanged.connect(self.update_sweep_summary)
-        self.update_sweep_summary()
+            ctrl.valueChanged.connect(self.update_scan_settings)
+        self.feed.valueChanged.connect(self.update_scan_eta)
+        self.baseline_s.valueChanged.connect(self.update_scan_eta)
+        self.update_scan_settings()
         self.progress = QProgressBar()
         self.progress.setValue(0)
-        layout.addWidget(self.progress)
-        buttons = QHBoxLayout()
+        box_layout.addWidget(self.progress)
+        self.scan_eta_live = QLabel("")
+        self.scan_eta_live.setWordWrap(True)
+        box_layout.addWidget(self.scan_eta_live)
         self.scan_btn = button("START AUTOMATIC SCAN", self.start_scan)
-        buttons.addWidget(self.scan_btn)
-        buttons.addWidget(button("SOFTWARE HOLD / STOP", self.hold, "danger"))
-        layout.addLayout(buttons)
-        layout.addWidget(self.make_refinement_box())
+        box_layout.addWidget(self.scan_btn)
+        box_layout.addStretch()
+        cards.addWidget(self.make_refinement_box(), 1, 0)
+
+        results = self.scan_card("4. Results")
+        rl = QVBoxLayout(results)
+        rl.addWidget(self.scan_hint("Review the live plots and saved measurement data."))
         self.output = QLabel("Results will be saved as timestamped CSV files under measurements/.")
         self.output.setWordWrap(True)
-        layout.addWidget(self.output)
+        rl.addWidget(self.output)
+        rl.addWidget(button("OPEN LIVE RESULTS", lambda: self.tabs.setCurrentIndex(2)))
+        rl.addStretch()
+        cards.addWidget(results, 1, 1)
         layout.addStretch()
         # the tab is longer than the window when the dropdowns are open: scroll vertically instead of cutting it off
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         scroll.setWidget(page)
-        return scroll
+        tab_layout.addWidget(scroll, 1)
+        return tab
 
     def make_refinement_box(self):
-        box = QGroupBox("Refinement round 1 (extra nodes where the coarse sweep is not accurate enough)")
+        box = self.scan_card("3. Refinement Sweep")
         outer = QVBoxLayout(box)
-        self.refine_summary = QLabel()
-        self.refine_summary.setWordWrap(True)
-        outer.addWidget(self.refine_summary)
+        outer.addWidget(self.scan_hint("Measure extra points where the coarse grid needs more detail."))
         self.refine_section = CollapsibleSection("Advanced refinement settings")
         outer.addWidget(self.refine_section)
         grid = QGridLayout()
@@ -353,31 +411,32 @@ class MainWindow(QMainWindow):
         self.r_spot = spin(0, 100, SPOT_CHECK_FRACTION * 100, 1, " %")
         self.r_miss = QSpinBox(); self.r_miss.setRange(0, 1000); self.r_miss.setValue(N_MISS_MAX)
         self.r_dmin = spin(0, 500, D_MIN_MM, 1, " mm")
-        self.r_seed_fixed = QCheckBox("Fixed seed (otherwise a new random seed every round)")
+        self.r_seed_fixed = QCheckBox("Fixed seed")
+        self.r_seed_fixed.setToolTip("Otherwise a new random seed is selected every round.")
         self.r_seed = QSpinBox(); self.r_seed.setRange(0, 2147483647); self.r_seed.setValue(1); self.r_seed.setEnabled(False)
         self.r_seed_fixed.toggled.connect(self.r_seed.setEnabled)
         fields = [("k (significance factor)", self.r_k), ("ΔU_tol (corner test)", self.r_du_tol),
                   ("ΔU_int (centre test)", self.r_du_int), ("Spot checks (share of unflagged cells)", self.r_spot),
                   ("n_miss_max (spot-check misses allowed)", self.r_miss), ("d_min (smallest spacing)", self.r_dmin)]
         for index, (label, entry) in enumerate(fields):
-            grid.addWidget(QLabel(label), index % 3, (index // 3) * 2)
-            grid.addWidget(entry, index % 3, (index // 3) * 2 + 1)
-        grid.addWidget(self.r_seed_fixed, 3, 0, 1, 3); grid.addWidget(self.r_seed, 3, 3)
+            field_label = QLabel(label)
+            field_label.setWordWrap(True)
+            grid.addWidget(field_label, index, 0)
+            grid.addWidget(entry, index, 1)
+        grid.addWidget(self.r_seed_fixed, 6, 0); grid.addWidget(self.r_seed, 6, 1)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
         self.sweep_source = QLabel()
         self.sweep_source.setWordWrap(True)
-        grid.addWidget(QLabel("Sweep to refine"), 4, 0); grid.addWidget(self.sweep_source, 4, 1, 1, 3)
-        grid.addWidget(button("Load scan CSV…", self.choose_sweep_csv, "soft"), 5, 0, 1, 2)
-        grid.addWidget(button("Use last sweep", self.use_last_sweep, "soft"), 5, 2, 1, 1)
-        grid.addWidget(button("Reset to defaults", self.reset_refinement_defaults, "soft"), 5, 3, 1, 1)
+        grid.addWidget(QLabel("Sweep to refine"), 7, 0, 1, 2)
+        grid.addWidget(self.sweep_source, 8, 0, 1, 2)
+        grid.addWidget(button("Load scan CSV…", self.choose_sweep_csv, "soft"), 9, 0)
+        grid.addWidget(button("Use last sweep", self.use_last_sweep, "soft"), 9, 1)
+        grid.addWidget(button("Reset to defaults", self.reset_refinement_defaults, "soft"), 10, 0, 1, 2)
         note = QLabel("N readings per point, settle time and feed are NOT set here: refinement always uses the "
                       "settings of the coarse sweep it refines, so both datasets are consistent.")
         note.setWordWrap(True)
-        grid.addWidget(note, 6, 0, 1, 4)
-        for ctrl in (self.r_k, self.r_du_tol, self.r_du_int, self.r_spot, self.r_dmin):
-            ctrl.valueChanged.connect(self.update_refine_summary)
-        self.r_miss.valueChanged.connect(self.update_refine_summary)
-        self.r_seed.valueChanged.connect(self.update_refine_summary)
-        self.r_seed_fixed.toggled.connect(self.update_refine_summary)
+        grid.addWidget(note, 11, 0, 1, 2)
         self.refine_progress = QProgressBar(); self.refine_progress.setValue(0)
         outer.addWidget(self.refine_progress)
         self.refine_status = QLabel("Run a baseline and a coarse sweep first; refinement then uses that sweep.")
@@ -385,7 +444,8 @@ class MainWindow(QMainWindow):
         outer.addWidget(self.refine_status)
         self.refine_btn = button("START REFINEMENT (ROUND 1)", self.start_refinement)
         outer.addWidget(self.refine_btn)
-        self.update_refine_summary()
+        outer.addStretch()
+        self.update_sweep_source()
         return box
 
     def refine_params(self):
@@ -393,14 +453,6 @@ class MainWindow(QMainWindow):
                                 spot_fraction=self.r_spot.value() / 100.0, n_miss_max=self.r_miss.value(),
                                 d_min_mm=self.r_dmin.value(),
                                 seed=self.r_seed.value() if self.r_seed_fixed.isChecked() else None)
-
-    def update_refine_summary(self):
-        seed = f"seed {self.r_seed.value()}" if self.r_seed_fixed.isChecked() else "random seed"
-        self.refine_summary.setText(
-            f"k = {self.r_k.value():g} · ΔU_tol {self.r_du_tol.value():g} m/s · ΔU_int {self.r_du_int.value():g} m/s · "
-            f"spot checks {self.r_spot.value():g} % · n_miss_max {self.r_miss.value()} · d_min {self.r_dmin.value():g} mm · {seed}\n"
-            "Home, centres of flagged and spot-check cells, centre test, then the edge midpoints of the cells that fail.")
-        self.update_sweep_source()
 
     def update_sweep_source(self):
         path = self.refine_sweep_path or self.controller.last_sweep_path
@@ -527,6 +579,7 @@ class MainWindow(QMainWindow):
         self.arm.setEnabled(hardware)
         self.arm.setChecked(False)
         self.update_controls()
+        self.update_scan_eta()
 
     def refresh_ports(self):
         try:
@@ -556,10 +609,37 @@ class MainWindow(QMainWindow):
             return False
         return True
 
+    def move_or_recover(self):
+        if self.busy or not self.connected or not self.motion_enabled or not self.is_armed():
+            return
+        if self.homed:
+            self.run_task("Move", self.controller.move_to,
+                          self.target_x.value(), self.target_z.value(), self.feed.value())
+            return
+        answer = QMessageBox.question(
+            self, "Homing bypass — system not homed",
+            "Are you sure you want to bypass homing and move manually?\n\n"
+            "Absolute target coordinates are unknown and will NOT be used. "
+            "Homing bypass only permits a short movement away from a minimum limit. "
+            "Check direction and free clearance in person; maximum limits are not installed.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        axis, ok = QInputDialog.getItem(self, "Homing bypass — axis", "Move away from minimum limit:",
+                                        ["+Z", "+X"], 0, False)
+        if not ok:
+            return
+        distance, ok = QInputDialog.getDouble(
+            self, "Homing bypass — distance", f"Relative distance (mm), at {RECOVERY_FEED:g} mm/min. "
+            "Verify physical clearance before pressing OK.", 1.0, 0.1, RECOVERY_MAX_MM, 1)
+        if ok:
+            self.run_task("Homing bypass", self.controller.recover, axis[1:], distance)
+
     def run_task(self, name, operation, *args):
         if self.busy:
             return
-        if name in ("Home", "Move", "Scan", "Refinement") and not self.is_armed():
+        if name in ("Home", "Move", "Homing bypass", "Scan", "Refinement") and not self.is_armed():
             return
         self.controller.prepare_operation()
         self.busy = True
@@ -580,14 +660,10 @@ class MainWindow(QMainWindow):
         if not self.busy and self.recommended_n is not None and 1 <= self.recommended_n <= MAX_READINGS_PER_NODE:
             self.samples.setValue(self.recommended_n)
 
-    def update_sweep_summary(self):
-        """One line that shows what the scan will do while the settings are closed."""
+    def update_scan_settings(self):
+        """Refresh map preview and timing when grid settings change."""
         self.update_map_preview()
-        self.sweep_summary.setText(
-            f"{self.nx.value()} × {self.nz.value()} = {self.nx.value() * self.nz.value()} points · "
-            f"X {self.x_start.value():.1f}–{self.x_end.value():.1f} mm · "
-            f"Z {self.z_start.value():.1f}–{self.z_end.value():.1f} mm · "
-            f"settle {self.settle.value():.1f} s · N = {self.samples.value()} readings per point")
+        self.update_scan_eta()
 
     def update_sampling_note(self):
         n = self.samples.value()
@@ -599,11 +675,85 @@ class MainWindow(QMainWindow):
                 message += f" Recommendation exceeds the {MAX_READINGS_PER_NODE:,} reading limit."
         self.sampling_note.setText(message)
 
-    def start_scan(self):
-        plan = ScanPlan(self.x_start.value(), self.x_end.value(), self.z_start.value(),
+    def current_scan_plan(self):
+        return ScanPlan(self.x_start.value(), self.x_end.value(), self.z_start.value(),
                         self.z_end.value(), self.nx.value(), self.nz.value(),
                         self.settle.value(), self.samples.value(), self.feed.value())
+
+    def scan_timing(self, plan):
+        mode = self.mode.currentText()
+        return estimate_scan(plan, self.scan_position if self.homed else None,
+                             dry=mode == "Custom ESP32 movement only",
+                             simulation=mode == "Simulation", baseline_hz=self.baseline_hz)
+
+    def update_scan_eta(self):
+        if not hasattr(self, "scan_eta") or not hasattr(self, "samples") or self.busy:
+            return
+        plan = self.current_scan_plan()
+        try:
+            plan.validate(self.controller.limits)
+        except ValueError as exc:
+            self.scan_eta.setText(f"Estimated sweep time unavailable: {exc}")
+            self.scan_eta_details.clear()
+            self.scan_eta.setToolTip("")
+            return
+        timing = self.scan_timing(plan)
+        mode = self.mode.currentText()
+        details = ("Simulation timing" if mode == "Simulation" else
+                   "Movement-only timing" if mode == "Custom ESP32 movement only" else
+                   f"{timing.reading_hz:.0f} Hz " + ("(measured baseline)" if self.baseline_hz else "(assumed until baseline)"))
+        if not timing.includes_approach and mode != "Simulation":
+            details += "; approach to first point excluded until homed"
+        text = (f"Estimated coarse sweep: ~{format_duration(timing.total_s)} · feed {plan.feed_mm_min:g} mm/min\n"
+                f"Travel {format_duration(timing.travel_s)} · settling {format_duration(timing.settle_s)} · "
+                f"sampling {format_duration(timing.sampling_s)} · overhead {format_duration(timing.overhead_s)}\n"
+                f"{details}. Estimate only; excludes homing and refinement.")
+        if mode != "Custom ESP32 movement only":
+            text += f" Including a new stationary baseline: ~{format_duration(timing.total_s + self.baseline_s.value())}."
+        exclusions = "Excludes homing and refinement"
+        if not timing.includes_approach and mode != "Simulation":
+            exclusions += "; first-point approach also excluded"
+        self.scan_eta.setText(f"Estimated sweep: ~{format_duration(timing.total_s)} · {plan.nx * plan.nz} points\n"
+                              f"{exclusions}.")
+        self.scan_eta.setToolTip(text)
+        self.scan_eta_details.setText(text)
+
+    def start_scan(self):
+        if self.busy:
+            return
+        plan = self.current_scan_plan()
+        try:
+            plan.validate(self.controller.limits)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid scan settings", str(exc))
+            return
+        timing = self.scan_timing(plan)
         self.run_task("Scan", self.controller.run_scan, plan)
+        if self.busy:  # armed and accepted by run_task
+            self.active_scan_timing = timing
+            self.scan_started_at = time.monotonic()
+            self.scan_eta_live.setText(f"Estimated remaining: ~{format_duration(timing.total_s)}")
+
+    def update_running_scan_eta(self, done, total):
+        timing = self.active_scan_timing
+        if timing is None or total != len(timing.node_seconds):
+            return
+        elapsed = time.monotonic() - self.scan_started_at
+        predicted_done = sum(timing.node_seconds[:done])
+        predicted_left = sum(timing.node_seconds[done:])
+        # Use observed/model time ratio once several nodes have completed.
+        factor = elapsed / predicted_done if done >= 3 and predicted_done > 0 else 1.0
+        remaining = predicted_left * factor
+        self.scan_eta_live.setText(f"Elapsed: {format_duration(elapsed)} · estimated remaining: "
+                                   f"~{format_duration(remaining)} ({done}/{total} points)")
+
+    def finish_scan_eta(self, completed):
+        if self.active_scan_timing is not None:
+            elapsed = time.monotonic() - self.scan_started_at
+            self.scan_eta_live.setText(f"{'Scan finished' if completed else 'Scan stopped / failed'} · "
+                                       f"elapsed: {format_duration(elapsed)}")
+            self.active_scan_timing = None
+            self.scan_started_at = None
 
     def start_baseline(self):
         if not self.is_armed():
@@ -637,6 +787,8 @@ class MainWindow(QMainWindow):
         self.mode.setEnabled(not self.connected and not self.busy)
         self.motion_port.setEnabled(not self.connected and not self.busy and self.mode.currentText() != "Simulation")
         dry = self.mode.currentText() == "Custom ESP32 movement only"
+        for ctrl in (self.feed, self.x_start, self.x_end, self.z_start, self.z_end, self.nx, self.nz, self.settle):
+            ctrl.setEnabled(not self.busy)
         self.samples.setEnabled(not dry and not self.busy)
         self.reset_samples_btn.setEnabled(not dry and not self.busy)
         self.use_recommendation_btn.setEnabled(available and self.sensor_active and not dry
@@ -645,7 +797,7 @@ class MainWindow(QMainWindow):
         self.scan_btn.setText("START MOVEMENT-ONLY GRID TEST" if dry else "START AUTOMATIC SCAN")
         self.arm.setEnabled(not self.busy and self.mode.currentText() != "Simulation")
         self.home_btn.setEnabled(available and self.motion_enabled)
-        self.move_btn.setEnabled(available and self.homed and self.motion_enabled)
+        self.move_btn.setEnabled(available and self.motion_enabled)
         self.scan_btn.setEnabled(available and self.homed and self.motion_enabled)
         self.baseline_btn.setEnabled(available and self.homed and self.sensor_active)
         self.refine_btn.setEnabled(available and self.sensor_active and self.motion_enabled and not dry)
@@ -662,6 +814,8 @@ class MainWindow(QMainWindow):
             except queue.Empty:
                 break
             if kind == "connected":
+                self.scan_position = None
+                self.baseline_hz = None
                 self.connected = True
                 self.baseline_result.setText("No baseline yet. Home first, then start the baseline.")
                 self.recommended_n = None
@@ -692,6 +846,8 @@ class MainWindow(QMainWindow):
                     self.log("Motion locked by firmware config.h; bench-check first.")
                 self.log("Connected to " + data["mode"] + (" (sensor active)" if data["sensor"] else " (no sensor)"))
             elif kind == "disconnected":
+                self.scan_position = None
+                self.baseline_hz = None
                 self.recommended_n = None
                 self.baseline_result.setText("No baseline yet. Home first, then start the baseline.")
                 self.update_sampling_note()
@@ -704,6 +860,7 @@ class MainWindow(QMainWindow):
                 self.status.setText("● DISCONNECTED")
                 self.status.setStyleSheet("color: #f59e0b; font-weight: 700;")
             elif kind == "position":
+                self.scan_position = data
                 self.current_x.setText(f"{data.x_mm:.2f} mm")
                 self.current_z.setText(f"{data.z_mm:.2f} mm")
                 self.set_map_probe(data.x_mm, data.z_mm)
@@ -718,6 +875,7 @@ class MainWindow(QMainWindow):
             elif kind == "scan_progress":
                 self.progress.setMaximum(data["total"])
                 self.progress.setValue(data["done"])
+                self.update_running_scan_eta(data["done"], data["total"])
             elif kind == "baseline_reading":
                 self.record_live(data["speed_ms"], data["voltage_v"])
             elif kind == "baseline_progress":
@@ -725,6 +883,7 @@ class MainWindow(QMainWindow):
                 self.baseline_progress.setValue(int(data["elapsed"] * 10))
             elif kind == "baseline_finished":
                 r, rec = data["result"], data["recommendation"]
+                self.baseline_hz = r.fs_hz
                 self.recommended_n = rec.n_readings
                 self.baseline_progress.setValue(self.baseline_progress.maximum())
                 self.baseline_result.setText(
@@ -732,9 +891,8 @@ class MainWindow(QMainWindow):
                     f"sigma {r.sigma_ms:.4f} m/s,  T_int {r.t_int_s*1000:.1f} ms.\n"
                     f"For SE = {rec.se_target_ms} m/s: N_eff required = {rec.n_eff_required:.2f}, "
                     f"recommended N = {rec.n_readings:,} raw readings (T_avg ~ {rec.t_avg_s:.2f} s). "
-                    "Advisory only; your selected readings / point are unchanged "
-                    "(apply it under 'Advanced coarse sweep settings' → Use recommendation). "
-                    "This baseline stays valid for the whole coarse sweep; repeat it if the tunnel speed changes.")
+                    "\nApply N via Advanced coarse sweep settings → Use recommendation. "
+                    "Repeat baseline if tunnel speed changes.")
                 self.update_sampling_note()
                 self.log("Baseline complete: " + data["path"])
             elif kind == "link_diagnostic":
@@ -767,11 +925,13 @@ class MainWindow(QMainWindow):
                 self.output.setText(f"Refinement files saved next to the sweep; report: {data['report_path']}")
                 self.log("Refinement " + ("complete: " if data["completed"] else "stopped: ") + data["combined_path"])
             elif kind == "scan_finished":
+                self.finish_scan_eta(True)
                 self.update_sweep_source()
                 skipped = f" ({data['failed']} skipped, SENSOR_FAILED)" if data.get("failed") else ""
                 self.output.setText(f"Saved {data['count']} points{skipped} to {data['path']}")
                 self.log("Scan complete: " + data["path"])
             elif kind == "dry_scan_finished":
+                self.finish_scan_eta(True)
                 self.output.setText(f"Completed {data['count']} movement-only points. No sensor data saved.")
                 self.log("Movement-only grid test complete.")
             elif kind == "measurement":
@@ -788,6 +948,8 @@ class MainWindow(QMainWindow):
                 self.activity.setText("ERROR — " + str(data))
                 self.status.setStyleSheet("color: #fca5a5; font-weight: 700;")
             elif kind == "task_done":
+                if data == "Scan":
+                    self.finish_scan_eta(False)
                 self.busy = False
                 self.homed = bool(self.controller.homed)
                 if not self.homed:
@@ -795,6 +957,7 @@ class MainWindow(QMainWindow):
                     self.current_z.setText("— mm")
                     self.set_map_probe(None, None)
                 self.update_controls()
+                self.update_scan_eta()
             self.update_controls()
         if self.live_dirty:
             self.draw_live()

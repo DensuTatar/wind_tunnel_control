@@ -23,6 +23,9 @@ constexpr float DEFAULT_FEED_MM_MIN = 4000.0f;
 constexpr float ACCELERATION_MM_S2 = 600.0f;
 constexpr float HOME_SEEK_MM_MIN = 1000.0f, HOME_FEED_MM_MIN = 300.0f;
 constexpr float HOME_PULLOFF_MM = 3.0f;
+// Unhomed recovery only: conservative starting values; verify on hardware.
+constexpr float RECOVERY_MAX_MM = 100.0f;
+constexpr float RECOVERY_FEED_MM_MIN = 1000.0f;
 constexpr unsigned HOME_SETTLE_MS = 250;
 constexpr unsigned STEP_PULSE_US = 10, DIR_SETUP_US = 1000;
 constexpr unsigned HEARTBEAT_TIMEOUT_MS = 2000; // host sends '~' while moving

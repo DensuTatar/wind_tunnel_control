@@ -44,8 +44,18 @@ class SimulatedMotion:
             self.state = "Idle"
         return self.position
 
+    def recover(self, axis, distance_mm, cancelled):
+        if not self.connected or self.homed:
+            raise RuntimeError("Homing bypass requires connected, unhomed simulation")
+        self._check_cancel(cancelled)
+        time.sleep(0.15)
+        self._check_cancel(cancelled)
+        self.position = Position(self.position.x_mm + (distance_mm if axis == 'X' else 0),
+                                 self.position.z_mm + (distance_mm if axis == 'Z' else 0))
+        self.state = "Idle"
+
     def get_status(self):
-        return MachineStatus(self.state, self.position)
+        return MachineStatus(self.state if self.homed else "Unhomed", self.position if self.homed else None)
 
     def feed_hold(self):
         self.state = "Hold"

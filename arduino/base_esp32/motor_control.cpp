@@ -90,12 +90,24 @@ bool CoreXZController::check(Phase phase,bool otherInitiallyPressed,bool& hit) {
 // Bresenham/DDA interpolation, absolute motor steps and path-based trapezoid/
 // triangle. Midpoint speed avoids singularity at zero; time is never shortened
 // to catch up if software timing overruns. No acceleration across separate moves.
-bool CoreXZController::segment(long da,long db,float feed,Phase phase,bool& hit) {
+bool CoreXZController::segment(long da,long db,float feed,Phase phase,bool& hit,bool recovery) {
     long na=labs(da), nb=labs(db), n=na>nb?na:nb;
     int sa=(da>0)-(da<0), sb=(db>0)-(db<0);
     bool selectedX = phase == SEEK_X || phase == RELEASE_X;
     bool other = phase != NORMAL && (selectedX ? zMinTriggered() : xMinTriggered());
-    if (!check(phase,other,hit)) return false;
+    // A selected minimum switch may initially be pressed during recovery,
+    // but after releasing it must not trigger again. Other checks stay active.
+    bool released = !(selectedX ? xMinTriggered() : zMinTriggered());
+    auto checkMove = [&]() {
+        if (!check(phase,other,hit)) return false;
+        if (recovery) {
+            bool pressed = selectedX ? xMinTriggered() : zMinTriggered();
+            if (pressed && released) return fail("RECOVERY_MIN_LIMIT");
+            if (!pressed) released = true;
+        }
+        return true;
+    };
+    if (!checkMove()) return false;
     if (hit || !n) return true;
     float dx=(da+db)/(2.0f*STEPS_PER_MM*X_POSITION_CALIBRATION);
     float dz=(da-db)/(2.0f*STEPS_PER_MM*Z_POSITION_CALIBRATION);
@@ -115,7 +127,7 @@ bool CoreXZController::segment(long da,long db,float feed,Phase phase,bool& hit)
     for (long i=0;i<n;++i) {
         // If the stationary switch releases, do not allow it to re-trigger.
         if (other && !(selectedX ? zMinTriggered() : xMinTriggered())) other=false;
-        if (!check(phase,other,hit)) return false;
+        if (!checkMove()) return false;
         if (hit) return true;
         float s=(i+0.5f)*ds;
         float v=minf(vmax,sqrtf(2*ACCELERATION_MM_S2*minf(s,distance-s)));
@@ -124,7 +136,7 @@ bool CoreXZController::segment(long da,long db,float feed,Phase phase,bool& hit)
         // Poll during wait, then recheck switches immediately before issuing pulses.
         unsigned long t=micros();
         while ((unsigned long)(micros()-t) < period-STEP_PULSE_US) {
-            if (!check(phase,other,hit)) return false;
+            if (!checkMove()) return false;
             if (hit) return true;
             unsigned long elapsed=micros()-t;
             if (elapsed < period-STEP_PULSE_US) {
@@ -132,7 +144,7 @@ bool CoreXZController::segment(long da,long db,float feed,Phase phase,bool& hit)
                 if (left>2000) delay(1); else if (left>100) delayMicroseconds(100);
             }
         }
-        if (!check(phase,other,hit)) return false;
+        if (!checkMove()) return false;
         if (hit) return true;
         ea+=na; eb+=nb;
         bool pa=ea>=n,pb=eb>=n;
@@ -142,11 +154,11 @@ bool CoreXZController::segment(long da,long db,float feed,Phase phase,bool& hit)
         if (pa) digitalWrite(MOTOR_A_STEP_PIN,LOW);
         if (pb) digitalWrite(MOTOR_B_STEP_PIN,LOW);
     }
-    return check(phase,other,hit);
+    return checkMove();
 }
-bool CoreXZController::axisSegment(bool xAxis,float distance,float feed,Phase phase,bool& hit) {
+bool CoreXZController::axisSegment(bool xAxis,float distance,float feed,Phase phase,bool& hit,bool recovery) {
     long s=lroundf(distance*STEPS_PER_MM*(xAxis?X_POSITION_CALIBRATION:Z_POSITION_CALIBRATION));
-    return segment(s,xAxis?s:-s,feed,phase,hit);
+    return segment(s,xAxis?s:-s,feed,phase,hit,recovery);
 }
 bool CoreXZController::homeAxis(bool xAxis) {
     Phase seek=xAxis?SEEK_X:SEEK_Z; 
@@ -220,6 +232,20 @@ bool CoreXZController::home() {
     fault = "NONE";
 
     return true;
+}
+
+bool CoreXZController::recover(bool xAxis,float distanceMM) {
+    // Never establish an absolute position through recovery.
+    if (homed) { fault = "RECOVERY_UNHOMED_ONLY"; return false; }
+    if (!isfinite(distanceMM) || distanceMM < 0.1f || distanceMM > RECOVERY_MAX_MM)
+        return fail("RECOVERY_DISTANCE_OUT_OF_RANGE");
+    if (!start()) return false;
+    bool hit=false;
+    if (!axisSegment(xAxis,distanceMM,RECOVERY_FEED_MM_MIN,
+                     xAxis?RELEASE_X:RELEASE_Z,hit,true)) return false;
+    if (xAxis ? xMinTriggered() : zMinTriggered())
+        return fail("SWITCH_DID_NOT_RELEASE");
+    return true; // homed remains false
 }
 
 bool CoreXZController::moveTo(float x,float z,float feed) {
